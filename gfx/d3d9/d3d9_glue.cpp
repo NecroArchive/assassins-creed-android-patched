@@ -30,6 +30,8 @@ extern "C" {
 #include "tmrt.h"
 }
 
+extern "C" void ac_game_on_present(void);
+
 static constexpr uint32_t kMethodBase = 0x7e000000u;
 static constexpr uint32_t kKinds = 16, kMaxMethods = 119;
 static constexpr uint32_t kSizes[kKinds] = {0, 17, 119, 22, 22, 17, 14, 14, 5, 5, 5, 6, 8, 10, 22, 11};
@@ -95,6 +97,7 @@ static void adpf_report(uint64_t work_ns, int target_fps) {
 }
 #endif
 static void before_present() {
+    ac_game_on_present();
     ft_start = ft_now();
     std::unique_lock<std::mutex> lk(g_pause_mu);
     if (!g_paused) return;

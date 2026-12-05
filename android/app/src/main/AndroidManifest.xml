@@ -15,6 +15,7 @@
             android:value="3.0" />
         <activity
             android:name=".MainActivity"
+            android:colorMode="hdr"
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"

@@ -38,8 +38,19 @@ case 43:{*argumentCount=7;return device->Clear(static_cast<DWORD>(args[1]),stati
 case 44:{*argumentCount=3;return device->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(args[1]),static_cast<const D3DMATRIX*>(pointer(args[2])));}
 case 45:{*argumentCount=3;return device->GetTransform(static_cast<D3DTRANSFORMSTATETYPE>(args[1]),static_cast<D3DMATRIX*>(pointer(args[2])));}
 case 46:{*argumentCount=3;return device->MultiplyTransform(static_cast<D3DTRANSFORMSTATETYPE>(args[1]),static_cast<const D3DMATRIX*>(pointer(args[2])));}
-case 47:{*argumentCount=2;return device->SetViewport(static_cast<const D3DVIEWPORT9*>(pointer(args[1])));}
-case 48:{*argumentCount=2;return device->GetViewport(static_cast<D3DVIEWPORT9*>(pointer(args[1])));}
+case 47:{
+    *argumentCount=2;
+    auto* vp=static_cast<const D3DVIEWPORT9*>(pointer(args[1]));
+    if(!vp)return D3DERR_INVALIDCALL;
+    D3DVIEWPORT9 full=*vp;
+    uint32_t nw=0, nh=0;
+    getNativeScreenSize(nw, nh);
+    if(nw>0 && nh>0 && full.Height==nh && full.Width<nw){
+        full.X=0;
+        full.Width=nw;
+    }
+    return device->SetViewport(&full);
+}
 case 49:{*argumentCount=2;return device->SetMaterial(static_cast<const D3DMATERIAL9*>(pointer(args[1])));}
 case 50:{*argumentCount=2;return device->GetMaterial(static_cast<D3DMATERIAL9*>(pointer(args[1])));}
 case 51:{*argumentCount=3;return device->SetLight(static_cast<DWORD>(args[1]),static_cast<const D3DLIGHT9*>(pointer(args[2])));}
@@ -66,16 +77,43 @@ case 71:{*argumentCount=3;return device->SetPaletteEntries(static_cast<UINT>(arg
 case 72:{*argumentCount=3;return device->GetPaletteEntries(static_cast<UINT>(args[1]),static_cast<PALETTEENTRY*>(pointer(args[2])));}
 case 73:{*argumentCount=2;return device->SetCurrentTexturePalette(static_cast<UINT>(args[1]));}
 case 74:{*argumentCount=2;return device->GetCurrentTexturePalette(static_cast<UINT*>(pointer(args[1])));}
-case 75:{*argumentCount=2;return device->SetScissorRect(static_cast<const RECT*>(pointer(args[1])));}
+case 75:{
+    *argumentCount=2;
+    const RECT* rc=static_cast<const RECT*>(pointer(args[1]));
+    if(!rc)return D3DERR_INVALIDCALL;
+    RECT fixed=*rc;
+    uint32_t nw=0, nh=0;
+    getNativeScreenSize(nw, nh);
+    if(nw>0 && nh>0 && fixed.top==0 && fixed.bottom>=int(nh) && fixed.left>0 && fixed.right<int(nw)){
+        fixed.left=0;
+        fixed.right=int(nw);
+    }
+    return device->SetScissorRect(&fixed);
+}
 case 76:{*argumentCount=2;return device->GetScissorRect(static_cast<RECT*>(pointer(args[1])));}
 case 77:{*argumentCount=2;return device->SetSoftwareVertexProcessing(static_cast<WINBOOL>(args[1]));}
 case 78:{*argumentCount=1;return device->GetSoftwareVertexProcessing();}
 case 79:{*argumentCount=2;return device->SetNPatchMode(floatValue(args[1]));}
 case 80:{*argumentCount=1;return floatBits(device->GetNPatchMode());}
 case 81:{*argumentCount=4;return device->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]));}
-case 82:{*argumentCount=7;return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<INT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<UINT>(args[5]),static_cast<UINT>(args[6]));}
-case 83:{*argumentCount=5;if(drawQuadAsTriangle(device,args[1],args[2],pointer(args[3]),args[4]))return D3D_OK;return device->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<const void*>(pointer(args[3])),static_cast<UINT>(args[4]));}
-case 84:{*argumentCount=9;return device->DrawIndexedPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<const void*>(pointer(args[5])),static_cast<D3DFORMAT>(args[6]),static_cast<const void*>(pointer(args[7])),static_cast<UINT>(args[8]));}
+case 82:{
+    *argumentCount=7;
+    if(skipPillarboxVBDraw(device, args[1], static_cast<INT>(args[2]), static_cast<UINT>(args[3]), static_cast<UINT>(args[4]), static_cast<UINT>(args[6]))) return D3D_OK;
+    return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<INT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<UINT>(args[5]),static_cast<UINT>(args[6]));
+}
+case 83:{
+    *argumentCount=5;
+    const void* ptr = pointer(args[3]);
+    if(skipPillarboxDraw(device, args[1], args[2], ptr, args[4])) return D3D_OK;
+    if(drawQuadAsTriangle(device, args[1], args[2], ptr, args[4])) return D3D_OK;
+    return device->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]), static_cast<UINT>(args[2]), ptr, static_cast<UINT>(args[4]));
+}
+case 84:{
+    *argumentCount=9;
+    const void* vptr = pointer(args[7]);
+    if(skipPillarboxDraw(device, args[1], args[4], vptr, args[8])) return D3D_OK;
+    return device->DrawIndexedPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<const void*>(pointer(args[5])),static_cast<D3DFORMAT>(args[6]),vptr,static_cast<UINT>(args[8]));
+}
 case 85:{*argumentCount=7;return device->ProcessVertices(static_cast<UINT>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]),nativeObject<IDirect3DVertexBuffer9>(args[4]),nativeObject<IDirect3DVertexDeclaration9>(args[5]),static_cast<DWORD>(args[6]));}
 case 86:{*argumentCount=3;IDirect3DVertexDeclaration9* object2=nullptr;noteVertexDeclaration(static_cast<const D3DVERTEXELEMENT9*>(pointer(args[1])));HRESULT status=device->CreateVertexDeclaration(static_cast<const D3DVERTEXELEMENT9*>(pointer(args[1])),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::Declaration):0);return status;}
 case 87:{*argumentCount=2;return device->SetVertexDeclaration(nativeObject<IDirect3DVertexDeclaration9>(args[1]));}
@@ -85,13 +123,29 @@ case 90:{*argumentCount=2;return device->GetFVF(static_cast<DWORD*>(pointer(args
 case 91:{*argumentCount=3;IDirect3DVertexShader9* object2=nullptr;HRESULT status=device->CreateVertexShader(static_cast<const DWORD*>(pointer(args[1])),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::VertexShader):0);return status;}
 case 92:{*argumentCount=2;return device->SetVertexShader(nativeObject<IDirect3DVertexShader9>(args[1]));}
 case 93:{*argumentCount=2;IDirect3DVertexShader9* object1=nullptr;HRESULT status=device->GetVertexShader(args[1]?&object1:nullptr);if(args[1])write(args[1],SUCCEEDED(status)?wrap(object1,Kind::VertexShader):0);return status;}
-case 94:{*argumentCount=4;return device->SetVertexShaderConstantF(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<UINT>(args[3]));}
+        case 94:{*argumentCount=4;
+            const float* src=static_cast<const float*>(pointer(args[2]));
+            uint32_t count=args[3];
+            if(src&&count==4&&ac_d3d9_aspect_ratio>1.78f){
+                // Detect 4x4 projection matrix where P[1][1] / P[0][0] == 16:9 (1.777778)
+                float m00=src[0],m11=src[5];
+                if(m00>0.1f&&m11>0.1f&&std::fabs((m11/m00)-(16.0f/9.0f))<0.01f){
+                    float fixed[16];std::memcpy(fixed,src,64);
+                    fixed[0]=m11/ac_d3d9_aspect_ratio;
+                    return device->SetVertexShaderConstantF(args[1],fixed,4);
+                }
+            }
+            return device->SetVertexShaderConstantF(args[1],src,count);}
 case 95:{*argumentCount=4;return device->GetVertexShaderConstantF(static_cast<UINT>(args[1]),static_cast<float*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 96:{*argumentCount=4;return device->SetVertexShaderConstantI(static_cast<UINT>(args[1]),static_cast<const int*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 97:{*argumentCount=4;return device->GetVertexShaderConstantI(static_cast<UINT>(args[1]),static_cast<int*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 98:{*argumentCount=4;return device->SetVertexShaderConstantB(static_cast<UINT>(args[1]),static_cast<const WINBOOL*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 99:{*argumentCount=4;return device->GetVertexShaderConstantB(static_cast<UINT>(args[1]),static_cast<WINBOOL*>(pointer(args[2])),static_cast<UINT>(args[3]));}
-case 100:{*argumentCount=5;return device->SetStreamSource(static_cast<UINT>(args[1]),nativeObject<IDirect3DVertexBuffer9>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]));}
+case 100:{
+    *argumentCount=5;
+    if(args[1]==0) g_stream0 = { args[2], args[3], args[4] };
+    return device->SetStreamSource(static_cast<UINT>(args[1]),nativeObject<IDirect3DVertexBuffer9>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]));
+}
 case 101:{*argumentCount=5;IDirect3DVertexBuffer9* object2=nullptr;HRESULT status=device->GetStreamSource(static_cast<UINT>(args[1]),args[2]?&object2:nullptr,static_cast<UINT*>(pointer(args[3])),static_cast<UINT*>(pointer(args[4])));if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::VertexBuffer):0);return status;}
 case 102:{*argumentCount=3;return device->SetStreamSourceFreq(static_cast<UINT>(args[1]),static_cast<UINT>(args[2]));}
 case 103:{*argumentCount=3;return device->GetStreamSourceFreq(static_cast<UINT>(args[1]),static_cast<UINT*>(pointer(args[2])));}

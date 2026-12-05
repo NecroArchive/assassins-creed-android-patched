@@ -8,9 +8,6 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
-extern float ac_d3d9_aspect_ratio;
-static int g_ws_patched = 0;
-
 void tm_memdump_sync(void);
 
 /* AC_DIAG_JUDY=1: the Judy-array copy loop at 0x00928F00 calls JudyLNext (0x00937030) at
@@ -77,6 +74,21 @@ static void ins_after(uint32_t va) {
     uint32_t r = tm_call_guest(0x0093D9D0u, 3, ins_pp, ins_idx, je);
     TM_ERR("diag: JudyLIns(PPArray %08X -> %08X, index %08X) failed on call %u (copy loop %u); retry -> %08X errno %u id %u",
            ins_pp, rd32(ins_pp), ins_idx, ins_n, g_copy_calls, r, rd32(je), rd32(je + 4));
+}
+
+extern float ac_d3d9_aspect_ratio;
+static int g_ws_patched = 0;
+
+void ac_game_on_present(void) {
+    if (g_ws_patched) return;
+    float target = ac_d3d9_aspect_ratio;
+    if (target <= 1.78f) { g_ws_patched = 1; return; }
+    uint32_t target_bits;
+    memcpy(&target_bits, &target, sizeof(target_bits));
+    for (uint32_t va = 0x012B0000u; va < 0x01550000u; va += 4u) {
+        if (rd32(va) == 0x3FE38E39u) wr32(va, target_bits);
+    }
+    g_ws_patched = 1;
 }
 
 void ac_game_register(void) {

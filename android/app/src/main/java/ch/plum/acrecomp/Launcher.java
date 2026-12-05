@@ -221,16 +221,17 @@ final class Launcher {
         f.requestFocus();
     }
 
-    // settings: key, labelRes, values (stored), labelsRes (0 = native language names)
-    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "log" };
-    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, R.string.set_log };
+    // settings: key, labelRes, values (stored), labelsRes (0 = custom inline labels)
+    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "enhance", "log" };
+    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, 0, R.string.set_log };
     static final String[] SETTING_VALS = {
             "English|German|French|Italian|Spanish",
             "30|60",
             "auto|on|off",
+            "1|0",
             "0|1",
     };
-    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, R.string.set_log_vals };
+    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, 0, R.string.set_log_vals };
     static final String[] LANG_NAMES = { "English", "Deutsch", "Français", "Italiano", "Español" };
 
     static String get(SharedPreferences p, String key) {
@@ -258,12 +259,14 @@ final class Launcher {
             final String key = SETTING_KEYS[idx];
             final int labelRes = SETTING_LABELS[idx];
             final String[] vals = SETTING_VALS[idx].split("\\|");
-            final String[] labels = SETTING_VAL_LABELS[idx] == 0 ? LANG_NAMES : S.list(SETTING_VAL_LABELS[idx]);
+            final String[] labels = key.equals("enhance") ? new String[] { "On", "Off" }
+                    : (SETTING_VAL_LABELS[idx] == 0 ? LANG_NAMES : S.list(SETTING_VAL_LABELS[idx]));
+            final String titleText = key.equals("enhance") ? "HDR & Clarity" : S.t(labelRes);
             TextView b = (TextView) button("", false, null);
             Runnable refresh = () -> {
                 String cur = get(prefs, key);
                 int i = 0; for (int k = 0; k < vals.length; k++) if (vals[k].equals(cur)) i = k;
-                b.setText(S.f(R.string.setting_line, S.t(labelRes), labels[i]));
+                b.setText(S.f(R.string.setting_line, titleText, labels[i]));
             };
             refresh.run();
             b.setOnClickListener(x -> {
