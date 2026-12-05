@@ -30,6 +30,8 @@ final class Launcher {
         void importFolder();
         void importZip();
         void cancelImport();
+        void importTurnipZip();
+        void clearTurnip();
         void onLanguageChanged(String lang);
         void clearJitCache();
         String jitCacheInfo();
@@ -282,6 +284,20 @@ final class Launcher {
                     : S.t(R.string.btn_clear_jit);
             panel.addView(button(label, false, x -> { act.clearJitCache(); showSettings(); }));
         }
+
+        // Turnip import
+        String turnipName = prefs.getString("turnip_name", "");
+        String turnipLabel = turnipName.isEmpty()
+                ? "GPU Driver: System (Default)"
+                : "GPU Driver: " + turnipName;
+        panel.addView(button(turnipLabel, false, x -> act.importTurnipZip()));
+        if (!turnipName.isEmpty()) {
+            panel.addView(button("Reset GPU Driver to System", false, x -> {
+                act.clearTurnip();
+                showSettings();
+            }));
+        }
+
         panel.addView(button(S.t(R.string.btn_copy_log), false, x -> act.copyLog()));
         TextView note = text(S.t(R.string.settings_note), 12, DIM, false);
         note.setPadding(dp(4), dp(6), dp(4), dp(6));

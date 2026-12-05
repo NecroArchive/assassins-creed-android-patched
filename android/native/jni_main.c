@@ -263,3 +263,32 @@ JNIEXPORT jint JNICALL Java_ch_plum_acrecomp_MainActivity_nativeClearJitCache(JN
     return 0;
 #endif
 }
+
+extern void dxvkAndroidSetInstanceProcAddr(void *entry);
+
+JNIEXPORT jboolean JNICALL Java_ch_plum_acrecomp_MainActivity_nativeLoadVulkanDriver(JNIEnv *env, jclass c, jstring path) {
+    (void)c;
+    if (!path) {
+        dxvkAndroidSetInstanceProcAddr(NULL);
+        return JNI_TRUE;
+    }
+    const char *ps = (*env)->GetStringUTFChars(env, path, NULL);
+    void *lib = dlopen(ps, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        __android_log_print(ANDROID_LOG_ERROR, "ACRecomp", "Turnip dlopen(%s) failed: %s", ps, dlerror());
+        (*env)->ReleaseStringUTFChars(env, path, ps);
+        return JNI_FALSE;
+    }
+    void *sym = dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!sym) sym = dlsym(lib, "vkGetInstanceProcAddr");
+    if (!sym) {
+        __android_log_print(ANDROID_LOG_ERROR, "ACRecomp", "Turnip dlsym failed in %s", ps);
+        dlclose(lib);
+        (*env)->ReleaseStringUTFChars(env, path, ps);
+        return JNI_FALSE;
+    }
+    dxvkAndroidSetInstanceProcAddr(sym);
+    __android_log_print(ANDROID_LOG_INFO, "ACRecomp", "Loaded custom Vulkan driver: %s", ps);
+    (*env)->ReleaseStringUTFChars(env, path, ps);
+    return JNI_TRUE;
+}

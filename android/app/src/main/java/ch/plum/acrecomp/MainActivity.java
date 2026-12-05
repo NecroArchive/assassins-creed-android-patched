@@ -67,6 +67,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static native long[] nativeJitStats();
     static native int nativeClearJitCache(String dir);
 
+    // Turnip import
+    static native boolean nativeLoadVulkanDriver(String soPath);
+
     // HUD
     private TextView hudText;
     private int lastPresentCount;
@@ -79,7 +82,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Launcher launcher;
     private SharedPreferences prefs;
     private volatile GameImporter importer;
-    static final int REQ_TREE = 11, REQ_ZIP = 12;
+    static final int REQ_TREE = 11, REQ_ZIP = 12, REQ_TURNIP = 13;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private static boolean started;      // the game runs once per process, whatever happens to the activity
     private boolean surfaceReady, startPending, overlayPinned, resumed;
@@ -253,6 +256,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void importFolder() { pickFolder(); }
             @Override public void importZip() { pickZip(); }
             @Override public void cancelImport() { GameImporter im = importer; if (im != null) im.cancel(); }
+            @Override public void importTurnipZip() {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+                try { startActivityForResult(i, REQ_TURNIP); }
+                catch (Exception e) { launcher.setStatusNotice("Picker error: " + e.getMessage()); }
+            }
+            @Override public void clearTurnip() {
+                File dir = new File(getFilesDir(), "turnip");
+                File[] files = dir.listFiles();
+                if (files != null) for (File f : files) f.delete();
+                prefs.edit().remove("turnip_so").remove("turnip_name").apply();
+                launcher.setStatusNotice("GPU driver reset to system default");
+            }
+
             @Override public void onLanguageChanged(String lang) {
                 S.apply(MainActivity.this, lang);
                 touchPad.refreshLabels();
@@ -481,6 +500,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null || data.getData() == null) { launcher.showImport(); return; }
+        if (req == REQ_TURNIP) { // Import turnip
+            installTurnipZip(uri);
+            return;
+        }
         Uri uri = data.getData();
         long zipSize = -1;
         if (req == REQ_ZIP) {
@@ -562,6 +585,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // HUD
         lastPresentCount = 0;
         lastPresentTime = SystemClock.elapsedRealtime();
+
+        // Turip load
+        String turnipSo = prefs.getString("turnip_so", null);
+        if (turnipSo != null && new File(turnipSo).isFile()) {
+            boolean ok = nativeLoadVulkanDriver(turnipSo);
+            Log.i(TAG, "Turnip driver (" + turnipSo + ") loaded=" + ok);
+        }
 
         nativeStart(new File(gameDir(), "AssassinsCreed_Dx9.exe").getAbsolutePath(), gameDir().getAbsolutePath(),
                 user.getAbsolutePath(), temp.getAbsolutePath());
@@ -865,4 +895,56 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Exception e) { return -1f; }
     }
 
+    // Turnip import
+    private void installTurnipZip(Uri uri) {
+        launcher.setStatusNotice("Installing Turnip driver...");
+        new Thread(() -> {
+            try {
+                File outDir = new File(getFilesDir(), "turnip");
+                outDir.mkdirs();
+                File[] old = outDir.listFiles();
+                if (old != null) for (File f : old) f.delete();
+
+                String zipName = "Turnip";
+                try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+                    if (c != null && c.moveToFirst() && !c.isNull(0)) zipName = c.getString(0);
+                } catch (Exception ignored) { }
+
+                File extractedSo = null;
+                try (InputStream is = getContentResolver().openInputStream(uri);
+                     java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(is)) {
+                    java.util.zip.ZipEntry ze;
+                    byte[] buf = new byte[65536];
+                    while ((ze = zis.getNextEntry()) != null) {
+                        if (ze.isDirectory()) continue;
+                        String name = new File(ze.getName()).getName();
+                        if (!name.endsWith(".so")) continue;
+                        File outFile = new File(outDir, name);
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            int n;
+                            while ((n = zis.read(buf)) > 0) fos.write(buf, 0, n);
+                        }
+                        outFile.setReadable(true, false);
+                        outFile.setExecutable(true, false);
+                        // Prefer the main vulkan ICD .so if the zip contains multiple libraries
+                        if (extractedSo == null || name.contains("vulkan")) extractedSo = outFile;
+                    }
+                }
+                if (extractedSo == null) {
+                    ui.post(() -> launcher.setStatusNotice("No .so driver found inside ZIP"));
+                    return;
+                }
+                final String soPath = extractedSo.getAbsolutePath();
+                final String label = zipName;
+                prefs.edit().putString("turnip_so", soPath).putString("turnip_name", label).apply();
+                ui.post(() -> {
+                    launcher.setStatusNotice("Installed driver: " + label);
+                    launcher.refreshPage();
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Turnip import failed", e);
+                ui.post(() -> launcher.setStatusNotice("Driver import failed: " + e.getMessage()));
+            }
+        }).start();
+    }
 }
