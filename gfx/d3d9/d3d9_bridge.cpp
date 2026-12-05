@@ -199,12 +199,32 @@ void frameCheck(IDirect3DDevice9* device){
     }
     ++n;
 }
+
+extern "C" float ac_d3d9_aspect_ratio = 16.0f / 9.0f;
+
+static void getNativeScreenSize(uint32_t& outW, uint32_t& outH) {
+    outW = 1280; outH = 720;
+#ifdef __ANDROID__
+    if (ANativeWindow* w = hostWindow.load()) {
+        int32_t nw = ANativeWindow_getWidth(w);
+        int32_t nh = ANativeWindow_getHeight(w);
+        if (nw > 0 && nh > 0) {
+            if (nw < nh) std::swap(nw, nh);
+            outW = static_cast<uint32_t>(nw);
+            outH = static_cast<uint32_t>(nh);
+        }
+    }
+#endif
+    if (outH > 0) ac_d3d9_aspect_ratio = static_cast<float>(outW) / static_cast<float>(outH);
+}
+
 // FIFO presentation paces frames to the display evenly; otherwise IMMEDIATE/MAILBOX and the glue's
 // frame limiter.
 UINT hostPresentInterval(){static int v=-1;if(v<0){const char* e=std::getenv("AC_VSYNC");v=e&&*e=='1';}return v?D3DPRESENT_INTERVAL_ONE:D3DPRESENT_INTERVAL_IMMEDIATE;}
 D3DPRESENT_PARAMETERS presentation(uint32_t address){
     auto p=static_cast<const uint32_t*>(pointer(address));if(!p)throw std::runtime_error("Null D3D9 presentation parameters");
-    D3DPRESENT_PARAMETERS result{};result.BackBufferWidth=p[0];result.BackBufferHeight=p[1];result.BackBufferFormat=static_cast<D3DFORMAT>(p[2]);result.BackBufferCount=hostBackBufferCount(p[3]);
+    uint32_t nw=0,nh=0;getNativeScreenSize(nw,nh);
+    D3DPRESENT_PARAMETERS result{};result.BackBufferWidth=nw;result.BackBufferHeight=nh;result.BackBufferFormat=static_cast<D3DFORMAT>(p[2]);result.BackBufferCount=hostBackBufferCount(p[3]);
     result.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);result.MultiSampleQuality=p[5];result.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);result.hDeviceWindow=dxvkAndroidGetWindowHandle();
     result.Windowed=p[8];result.EnableAutoDepthStencil=p[9];result.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);result.Flags=p[11];result.FullScreen_RefreshRateInHz=p[12];result.PresentationInterval=hostPresentInterval();return result;
 }
@@ -355,9 +375,25 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         case 3:*argumentCount=2;return D3DERR_NOTAVAILABLE;
         case 4:*argumentCount=1;return d3d->GetAdapterCount();
         case 5:*argumentCount=4;return d3d->GetAdapterIdentifier(args[1],args[2],static_cast<D3DADAPTER_IDENTIFIER9*>(pointer(args[3])));
-        case 6:*argumentCount=3;return d3d->GetAdapterModeCount(args[1],static_cast<D3DFORMAT>(args[2]));
-        case 7:*argumentCount=5;return d3d->EnumAdapterModes(args[1],static_cast<D3DFORMAT>(args[2]),args[3],static_cast<D3DDISPLAYMODE*>(pointer(args[4])));
-        case 8:*argumentCount=3;return d3d->GetAdapterDisplayMode(args[1],static_cast<D3DDISPLAYMODE*>(pointer(args[2])));
+        case 6:{*argumentCount=3;
+            uint32_t count=d3d->GetAdapterModeCount(args[1],static_cast<D3DFORMAT>(args[2]));
+            return count>0?count+1:1;}
+        case 7:{*argumentCount=5;
+            uint32_t count=d3d->GetAdapterModeCount(args[1],static_cast<D3DFORMAT>(args[2]));
+            if(args[3]==count){
+                auto* mode=static_cast<D3DDISPLAYMODE*>(pointer(args[4]));
+                if(!mode)return D3DERR_INVALIDCALL;
+                getNativeScreenSize(mode->Width,mode->Height);
+                mode->RefreshRate=60;
+                mode->Format=static_cast<D3DFORMAT>(args[2]);
+                return D3D_OK;
+            }
+            return d3d->EnumAdapterModes(args[1],static_cast<D3DFORMAT>(args[2]),args[3],static_cast<D3DDISPLAYMODE*>(pointer(args[4])));}
+        case 8:{*argumentCount=3;
+            auto* mode=static_cast<D3DDISPLAYMODE*>(pointer(args[2]));
+            HRESULT hr=d3d->GetAdapterDisplayMode(args[1],mode);
+            if(SUCCEEDED(hr)&&mode)getNativeScreenSize(mode->Width,mode->Height);
+            return hr;}
         case 9:*argumentCount=6;return d3d->CheckDeviceType(args[1],static_cast<D3DDEVTYPE>(args[2]),static_cast<D3DFORMAT>(args[3]),static_cast<D3DFORMAT>(args[4]),args[5]);
         case 10:{*argumentCount=7;auto format=static_cast<D3DFORMAT>(args[6]);auto type=static_cast<D3DRESOURCETYPE>(args[5]);
             HRESULT status=d3d->CheckDeviceFormat(args[1],static_cast<D3DDEVTYPE>(args[2]),static_cast<D3DFORMAT>(args[3]),args[4],type,format);
@@ -375,9 +411,22 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             surfaceRequested=true;auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
             while(!surfaceAvailable){if(std::chrono::steady_clock::now()>deadline)throw std::runtime_error("Android surface handover timed out");std::this_thread::sleep_for(std::chrono::milliseconds(1));}
             auto window=dxvkAndroidGetWindowHandle();if(!window)return D3DERR_DEVICELOST;
-            D3DPRESENT_PARAMETERS parameters{};parameters.BackBufferWidth=p[0];parameters.BackBufferHeight=p[1];parameters.BackBufferFormat=static_cast<D3DFORMAT>(p[2]);parameters.BackBufferCount=hostBackBufferCount(p[3]);
-            parameters.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);parameters.MultiSampleQuality=p[5];parameters.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);parameters.hDeviceWindow=window;
-            parameters.Windowed=p[8];parameters.EnableAutoDepthStencil=p[9];parameters.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);parameters.Flags=p[11];parameters.FullScreen_RefreshRateInHz=p[12];parameters.PresentationInterval=hostPresentInterval();
+            uint32_t nw=0,nh=0;getNativeScreenSize(nw,nh);
+            D3DPRESENT_PARAMETERS parameters{};
+            parameters.BackBufferWidth=nw;
+            parameters.BackBufferHeight=nh;
+            parameters.BackBufferFormat=static_cast<D3DFORMAT>(p[2]);
+            parameters.BackBufferCount=hostBackBufferCount(p[3]);
+            parameters.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);
+            parameters.MultiSampleQuality=p[5];
+            parameters.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);
+            parameters.hDeviceWindow=window;
+            parameters.Windowed=p[8];
+            parameters.EnableAutoDepthStencil=p[9];
+            parameters.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);
+            parameters.Flags=p[11];
+            parameters.FullScreen_RefreshRateInHz=p[12];
+            parameters.PresentationInterval=hostPresentInterval();
             IDirect3DDevice9* device=nullptr;HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4],&parameters,&device);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","D3D9 backbuffer %ux%u CreateDevice result=%08x",parameters.BackBufferWidth,parameters.BackBufferHeight,uint32_t(status));
             // Without a device the game carries on and faults later in its own

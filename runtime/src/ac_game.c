@@ -4,8 +4,12 @@
  */
 #include "tmrt.h"
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+
+extern float ac_d3d9_aspect_ratio;
+static int g_ws_patched = 0;
 
 void tm_memdump_sync(void);
 
@@ -83,4 +87,27 @@ void ac_game_register(void) {
         tm_hook_register(0x00928F62u, judy_before); tm_hook_register(0x00928F67u, judy_after);   /* JudyLNext */
         tm_hook_register(0x00928F4Au, ins_before); tm_hook_register(0x00928F4Fu, ins_after);     /* JudyLIns */
     }
+}
+
+/* Patch hardcoded 16:9 (1.7777778f / 0x3FE38E39) aspect ratio constants in .rdata
+ * to the native widescreen aspect ratio so the engine stops drawing side pillarboxes
+ * and expands horizontal FOV cleanly. */
+static void patch_widescreen_aspect(void) {
+    if (g_ws_patched) return;
+    float target = ac_d3d9_aspect_ratio;
+    if (target <= 1.78f) { g_ws_patched = 1; return; } /* already <= 16:9 */
+
+    uint32_t target_bits;
+    memcpy(&target_bits, &target, sizeof(target_bits));
+
+    /* Scan AssassinsCreed_Dx9.exe .rdata section (0x012B0000 .. 0x01550000) */
+    int patched = 0;
+    for (uint32_t va = 0x012B0000u; va < 0x01550000u; va += 4u) {
+        if (rd32(va) == 0x3FE38E39u) {
+            wr32(va, target_bits);
+            patched++;
+        }
+    }
+    TM_INFO("widescreen: patched %d aspect constants to %.4f (0x%08X)", patched, target, target_bits);
+    g_ws_patched = 1;
 }
