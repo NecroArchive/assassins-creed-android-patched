@@ -335,6 +335,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (eq > 0) nativeSetEnv(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
         }
         String dxvkConf = getIntent().getStringExtra("dxvk_conf");   // development: DXVK options, "a = b;c = d"
+        if (dxvkConf == null) {
+            dxvkConf = "dxvk.enableGraphicsPipelineLibrary = Auto;dxvk.numCompilerThreads = 2;d3d9.maxFrameLatency = 2;d3d9.floatEmulation = Auto";
+        }
         if (dxvkConf != null) {
             try {
                 File user = userDir();
@@ -613,6 +616,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
         if (!envs.contains(";AC_ENHANCE=")) nativeSetEnv("AC_ENHANCE", Launcher.get(prefs, "enhance"));
         if (!envs.contains(";AC_HALF_RES=")) nativeSetEnv("AC_HALF_RES", Launcher.get(prefs, "halfres"));
+        File dxvkCache = new File(getCacheDir(), "dxvk-cache");
+        dxvkCache.mkdirs();
+        nativeSetEnv("DXVK_STATE_CACHE", "1");
+        nativeSetEnv("DXVK_STATE_CACHE_PATH", dxvkCache.getAbsolutePath());
         File user = userDir();
         File temp = new File(getCacheDir(), "temp");
         user.mkdirs(); temp.mkdirs();
@@ -680,7 +687,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (show) { String t = nativeLogTail(); if (t != null) log.setText(t); }
             }
             poll();
-        }, 300);
+        }, nativePresentCount() > 0 ? 1000 : 300);
     }
 
     /** OOM-safe reader for the last 100 lines of acrecomp.log (at most 32 KiB). */

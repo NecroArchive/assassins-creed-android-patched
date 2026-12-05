@@ -229,7 +229,7 @@ final class Launcher {
             "English|German|French|Italian|Spanish",
             "30|60",
             "auto|on|off",
-            "1|0",
+            "100s|0",
             "1|0",
             "1|0",
             "0|1",
@@ -262,7 +262,7 @@ final class Launcher {
             final String key = SETTING_KEYS[idx];
             final int labelRes = SETTING_LABELS[idx];
             final String[] vals = SETTING_VALS[idx].split("\\|");
-            final String[] labels = key.equals("halfres") ? new String[] { "50% (SGSR)", "100% Native" }
+            final String[] labels = key.equals("halfres") ? new String[] { "100% (SGSR)", "100% Native" }
                     : (key.equals("enhance") || key.equals("hud")) ? new String[] { "On", "Off" }
                     : (SETTING_VAL_LABELS[idx] == 0 ? LANG_NAMES : S.list(SETTING_VAL_LABELS[idx]));
             final String titleText = key.equals("halfres") ? "Resolution"
