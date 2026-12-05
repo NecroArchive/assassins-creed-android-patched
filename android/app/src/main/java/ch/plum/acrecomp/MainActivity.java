@@ -176,12 +176,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // Soft keyboard for the game's text fields (profile name): a small button top-right.
         textSink = new TextSink(this, (vk, down) -> nativeKey(vk, down));
         frame.addView(textSink, new FrameLayout.LayoutParams(1, 1));
+
         // Top-right container for non-intrusive HUD + soft keyboard toggle
         LinearLayout topRight = new LinearLayout(this);
         topRight.setOrientation(LinearLayout.HORIZONTAL);
         topRight.setGravity(Gravity.CENTER_VERTICAL);
 
-        // Add HUD
+        // Bottom-center non-intrusive HUD
         hudText = new TextView(this);
         hudText.setTypeface(Typeface.MONOSPACE);
         hudText.setTextSize(11);
@@ -191,9 +192,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         hudText.setClickable(false);
         hudText.setFocusable(false);
         hudText.setVisibility(View.GONE);
-        topRight.addView(hudText);
+        frame.addView(hudText, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
 
-        // Add keyboard button
+        // Soft keyboard button top-right
         kbdButton = new TextView(this);
         kbdButton.setText("\u2328");
         kbdButton.setTextSize(22);
@@ -201,9 +205,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         kbdButton.setPadding(24, 10, 24, 10);
         kbdButton.setOnClickListener(v -> textSink.toggle());
         kbdButton.setVisibility(View.GONE);
-        topRight.addView(kbdButton);
-
-        frame.addView(topRight, new FrameLayout.LayoutParams(
+        frame.addView(kbdButton, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END));
@@ -500,11 +502,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null || data.getData() == null) { launcher.showImport(); return; }
+        Uri uri = data.getData();
         if (req == REQ_TURNIP) { // Import turnip
             installTurnipZip(uri);
             return;
         }
-        Uri uri = data.getData();
         long zipSize = -1;
         if (req == REQ_ZIP) {
             try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
