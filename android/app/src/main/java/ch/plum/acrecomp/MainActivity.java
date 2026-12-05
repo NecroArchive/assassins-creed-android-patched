@@ -67,6 +67,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static native long[] nativeJitStats();
     static native int nativeClearJitCache(String dir);
 
+    // HUD
+    private TextView hudText;
+    private int lastPresentCount;
+    private long lastPresentTime;
+
     private TextView status, log;
     private SurfaceView gameView;
     Surface surfaceHolderSurface() { return gameView != null ? gameView.getHolder().getSurface() : null; }
@@ -168,14 +173,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // Soft keyboard for the game's text fields (profile name): a small button top-right.
         textSink = new TextSink(this, (vk, down) -> nativeKey(vk, down));
         frame.addView(textSink, new FrameLayout.LayoutParams(1, 1));
+        // Top-right container for non-intrusive HUD + soft keyboard toggle
+        LinearLayout topRight = new LinearLayout(this);
+        topRight.setOrientation(LinearLayout.HORIZONTAL);
+        topRight.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Add HUD
+        hudText = new TextView(this);
+        hudText.setTypeface(Typeface.MONOSPACE);
+        hudText.setTextSize(11);
+        hudText.setTextColor(Color.argb(180, 220, 230, 220));
+        hudText.setBackgroundColor(Color.argb(90, 0, 0, 0));
+        hudText.setPadding(14, 6, 14, 6);
+        hudText.setClickable(false);
+        hudText.setFocusable(false);
+        hudText.setVisibility(View.GONE);
+        topRight.addView(hudText);
+
+        // Add keyboard button
         kbdButton = new TextView(this);
         kbdButton.setText("\u2328");
         kbdButton.setTextSize(22);
         kbdButton.setTextColor(Color.argb(170, 255, 255, 255));
-        kbdButton.setPadding(28, 12, 28, 12);
+        kbdButton.setPadding(24, 10, 24, 10);
         kbdButton.setOnClickListener(v -> textSink.toggle());
         kbdButton.setVisibility(View.GONE);
-        frame.addView(kbdButton, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+        topRight.addView(kbdButton);
+
+        frame.addView(topRight, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END));
+
         current = this;
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(
                 new android.hardware.input.InputManager.InputDeviceListener() {
@@ -529,6 +558,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // the engine only looks for newly connected XInput pads now and then, so a
         // first button press on a "not yet connected" pad would be missed.
         assignPads();
+
+        // HUD
+        lastPresentCount = 0;
+        lastPresentTime = SystemClock.elapsedRealtime();
+
         nativeStart(new File(gameDir(), "AssassinsCreed_Dx9.exe").getAbsolutePath(), gameDir().getAbsolutePath(),
                 user.getAbsolutePath(), temp.getAbsolutePath());
     }
@@ -547,6 +581,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (s != null && !s.isEmpty()) status.setText(s);
                 boolean stopped = s != null && (s.startsWith("Stopped") || s.startsWith("signal") || s.startsWith("Guest entry returned"));
                 boolean show = overlayPinned || stopped || nativePresentCount() == 0;
+
+                // HUD
+                boolean hudVisible = started && !show;
+                hudText.setVisibility(hudVisible ? View.VISIBLE : View.GONE);
+                if (hudVisible) {
+                    long now = SystemClock.elapsedRealtime();
+                    int curFrames = nativePresentCount();
+                    long dt = now - lastPresentTime;
+                    if (dt >= 500) { // update ~twice per second to keep numbers readable
+                        float fps = (curFrames - lastPresentCount) * 1000f / dt;
+                        lastPresentCount = curFrames;
+                        lastPresentTime = now;
+
+                        float[] cg = readCpuGpuTemps();
+                        float bat = readBatteryTemp();
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(String.format(java.util.Locale.US, "%.0f FPS", fps));
+                        if (cg[0] > 0) sb.append(String.format(java.util.Locale.US, " · CPU %.0f°", cg[0]));
+                        if (cg[1] > 0) sb.append(String.format(java.util.Locale.US, " · GPU %.0f°", cg[1]));
+                        if (bat > 0)   sb.append(String.format(java.util.Locale.US, " · BAT %.0f°", bat));
+                        hudText.setText(sb.toString());
+                    }
+                }
+
                 overlay.setVisibility(show ? View.VISIBLE : View.GONE);
                 if (show) { String t = nativeLogTail(); if (t != null) log.setText(t); }
             }
@@ -754,4 +812,57 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         return super.dispatchGenericMotionEvent(e);
     }
+
+    private float readBatteryTemp() {
+        Intent i = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (i == null) return -1f;
+        int tenths = i.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, -1);
+        return tenths > 0 ? tenths / 10f : -1f;
+    }
+
+    private float[] readCpuGpuTemps() {
+        float cpu = -1f, gpu = -1f;
+        try {
+            android.os.HardwarePropertiesManager hpm =
+                    (android.os.HardwarePropertiesManager) getSystemService(HARDWARE_PROPERTIES_SERVICE);
+            if (hpm != null) {
+                float[] c = hpm.getDeviceTemperatures(
+                        android.os.HardwarePropertiesManager.DEVICE_TEMPERATURE_CPU,
+                        android.os.HardwarePropertiesManager.TEMPERATURE_CURRENT);
+                float[] g = hpm.getDeviceTemperatures(
+                        android.os.HardwarePropertiesManager.DEVICE_TEMPERATURE_GPU,
+                        android.os.HardwarePropertiesManager.TEMPERATURE_CURRENT);
+                if (c != null && c.length > 0) cpu = c[0];
+                if (g != null && g.length > 0) gpu = g[0];
+            }
+        } catch (SecurityException ignored) {
+            // Fallback: scan /sys/class/thermal/thermal_zone* on handhelds that allow it
+            File[] zones = new File("/sys/class/thermal").listFiles((d, n) -> n.startsWith("thermal_zone"));
+            if (zones != null) {
+                for (File z : zones) {
+                    String type = readFirstLine(new File(z, "type")).toLowerCase(java.util.Locale.US);
+                    float val = parseTemp(readFirstLine(new File(z, "temp")));
+                    if (val <= 0) continue;
+                    if (cpu < 0 && type.contains("cpu")) cpu = val;
+                    else if (gpu < 0 && type.contains("gpu")) gpu = val;
+                }
+            }
+        }
+        return new float[] { cpu, gpu };
+    }
+
+    private static String readFirstLine(File f) {
+        try (BufferedReader r = new BufferedReader(new java.io.FileReader(f))) {
+            String s = r.readLine();
+            return s != null ? s.trim() : "";
+        } catch (Exception e) { return ""; }
+    }
+
+    private static float parseTemp(String raw) {
+        try {
+            float v = Float.parseFloat(raw);
+            return v > 1000f ? v / 1000f : v; // millidegrees -> degrees C
+        } catch (Exception e) { return -1f; }
+    }
+
 }
