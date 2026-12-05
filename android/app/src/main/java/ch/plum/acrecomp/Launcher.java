@@ -36,6 +36,7 @@ final class Launcher {
         void clearJitCache();
         String jitCacheInfo();
         void copyLog();
+        void saveLogToFolder();
         void quit();
     }
 
@@ -222,16 +223,18 @@ final class Launcher {
     }
 
     // settings: key, labelRes, values (stored), labelsRes (0 = custom inline labels)
-    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "enhance", "log" };
-    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, 0, R.string.set_log };
+    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "halfres", "enhance", "hud", "log" };
+    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, 0, 0, 0, R.string.set_log };
     static final String[] SETTING_VALS = {
             "English|German|French|Italian|Spanish",
             "30|60",
             "auto|on|off",
             "1|0",
+            "1|0",
+            "1|0",
             "0|1",
     };
-    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, 0, R.string.set_log_vals };
+    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, 0, 0, 0, R.string.set_log_vals };
     static final String[] LANG_NAMES = { "English", "Deutsch", "Français", "Italiano", "Español" };
 
     static String get(SharedPreferences p, String key) {
@@ -259,9 +262,13 @@ final class Launcher {
             final String key = SETTING_KEYS[idx];
             final int labelRes = SETTING_LABELS[idx];
             final String[] vals = SETTING_VALS[idx].split("\\|");
-            final String[] labels = key.equals("enhance") ? new String[] { "On", "Off" }
+            final String[] labels = key.equals("halfres") ? new String[] { "50% (SGSR)", "100% Native" }
+                    : (key.equals("enhance") || key.equals("hud")) ? new String[] { "On", "Off" }
                     : (SETTING_VAL_LABELS[idx] == 0 ? LANG_NAMES : S.list(SETTING_VAL_LABELS[idx]));
-            final String titleText = key.equals("enhance") ? "HDR & Clarity" : S.t(labelRes);
+            final String titleText = key.equals("halfres") ? "Resolution"
+                    : key.equals("enhance") ? "HDR & Clarity"
+                    : key.equals("hud") ? "Performance HUD"
+                    : S.t(labelRes);
             TextView b = (TextView) button("", false, null);
             Runnable refresh = () -> {
                 String cur = get(prefs, key);
@@ -302,6 +309,7 @@ final class Launcher {
         }
 
         panel.addView(button(S.t(R.string.btn_copy_log), false, x -> act.copyLog()));
+        panel.addView(button("Save Log to Folder…", false, x -> act.saveLogToFolder()));
         TextView note = text(S.t(R.string.settings_note), 12, DIM, false);
         note.setPadding(dp(4), dp(6), dp(4), dp(6));
         panel.addView(note);

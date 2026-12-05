@@ -84,6 +84,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile GameImporter importer;
     static final int REQ_TREE = 11, REQ_ZIP = 12, REQ_TURNIP = 13;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private static final int REQ_SAVE_LOG = 9042;
     private static boolean started;      // the game runs once per process, whatever happens to the activity
     private boolean surfaceReady, startPending, overlayPinned, resumed;
 
@@ -304,6 +305,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("ACRecomp log", tail));
                 launcher.setStatusNotice(S.t(R.string.log_copied));
             }
+            @Override public void saveLogToFolder() {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("text/plain");
+                intent.putExtra(Intent.EXTRA_TITLE, "acrecomp_log_" + System.currentTimeMillis() + ".txt");
+                try { startActivityForResult(intent, REQ_SAVE_LOG); }
+                catch (Exception e) { launcher.setStatusNotice("Picker error: " + e.getMessage()); }
+            }
             @Override public void quit() { finishAndRemoveTask(); android.os.Process.killProcess(android.os.Process.myPid()); }
         });
         frame.addView(launcher.root, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -515,6 +524,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             installTurnipZip(uri);
             return;
         }
+        if (req == REQ_SAVE_LOG) {
+            File logFile = new File(userDir(), "acrecomp.log");
+            if (!logFile.isFile()) {
+                launcher.setStatusNotice("No log file found yet.");
+                return;
+            }
+            try (java.io.InputStream in = new java.io.FileInputStream(logFile);
+                    java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out != null) {
+                    byte[] buf = new byte[8192];
+                    int len;
+                    while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+                    launcher.setStatusNotice("Log saved successfully.");
+                }
+            } catch (Exception e) {
+                launcher.setStatusNotice("Failed to save log: " + e.getMessage());
+            }
+            return;
+        }
         long zipSize = -1;
         if (req == REQ_ZIP) {
             try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
@@ -584,6 +612,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (thermalCapFps > 0) nativeSetMaxFps(thermalCapFps);
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
         if (!envs.contains(";AC_ENHANCE=")) nativeSetEnv("AC_ENHANCE", Launcher.get(prefs, "enhance"));
+        if (!envs.contains(";AC_HALF_RES=")) nativeSetEnv("AC_HALF_RES", Launcher.get(prefs, "halfres"));
         File user = userDir();
         File temp = new File(getCacheDir(), "temp");
         user.mkdirs(); temp.mkdirs();
@@ -624,7 +653,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 boolean show = overlayPinned || stopped || nativePresentCount() == 0;
 
                 // HUD
-                boolean hudVisible = started && !show;
+                boolean hudEnabled = "1".equals(Launcher.get(prefs, "hud"));
+                boolean hudVisible = started && !show && hudEnabled;
                 hudText.setVisibility(hudVisible ? View.VISIBLE : View.GONE);
                 if (hudVisible) {
                     long now = SystemClock.elapsedRealtime();

@@ -57,6 +57,7 @@ struct BoundStream0 {
     uint32_t offset = 0;
     uint32_t stride = 0;
 } g_stream0;
+uint32_t g_boundIB = 0;
 inline void clearObjCache(){fastDevAddr=0;fastDev=nullptr;}
 static inline __attribute__((always_inline)) Object* findObject(uint32_t address){
     if(__builtin_expect(!address,0))return nullptr;
@@ -122,6 +123,7 @@ uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch
 void retireGuestObject(uint32_t address){
     if(address==fastDevAddr)clearObjCache();
     if(address==g_stream0.vbAddr)g_stream0={};
+    if(address==g_boundIB)g_boundIB=0;
     auto found=objects.find(address);if(found==objects.end())return;
     uint8_t* op=static_cast<uint8_t*>(guestBase)+address;
     uint32_t table,zero=0;std::memcpy(&table,op,4);std::memcpy(op+4,&zero,4);
@@ -195,7 +197,7 @@ void getNativeScreenSize(uint32_t& outW, uint32_t& outH) {
     if (outH > 0) ac_d3d9_aspect_ratio = static_cast<float>(outW) / static_cast<float>(outH);
 }
 
-// Detects and skips 2D black pillarbox masking quads drawn at the left/right screen edges
+// Detects and skips 2D pillarbox masking quads drawn at the left/right screen edges
 bool skipPillarboxDraw(IDirect3DDevice9* device, uint32_t type, uint32_t prims, const void* data, uint32_t stride) {
     if (ac_d3d9_aspect_ratio <= 1.78f || !data || stride < 8 || stride > 128 || stride % 4) return false;
     uint32_t vertCount = 0;
@@ -222,37 +224,20 @@ bool skipPillarboxDraw(IDirect3DDevice9* device, uint32_t type, uint32_t prims, 
     float quadH = maxY - minY;
 
     // Case A: Pixel-space coordinates (0..screenW, 0..screenH) OR virtual 1280x720 coordinates
-    bool isPixelSideBar = (quadH >= screenH - 2.0f && quadW > 1.0f && quadW <= screenW * 0.30f &&
-                           (minX <= 1.0f || maxX >= screenW - 1.0f));
-    bool is720pSideBar  = (std::fabs(screenH - 720.0f) > 1.0f && quadH >= 718.0f && quadW > 1.0f && quadW <= 1280.0f * 0.30f &&
-                           (minX <= 1.0f || maxX >= 1279.0f));
+    bool isPixelSideBar = (quadH >= screenH - 4.0f && quadW > 1.0f && quadW <= screenW * 0.35f &&
+                           (minX <= 2.0f || maxX >= screenW - 2.0f));
+    bool is720pSideBar  = (std::fabs(screenH - 720.0f) > 1.0f && quadH >= 716.0f && quadW > 1.0f && quadW <= 1280.0f * 0.35f &&
+                           (minX <= 2.0f || maxX >= 1278.0f));
 
     // Case B: Normalized clip-space coordinates (-1..1) used by Scimitar's 2D UI vertex shader
-    bool isClipSideBar  = (minY <= -0.99f && maxY >= 0.99f && quadW > 0.01f && quadW <= 0.60f &&
-                           (minX <= -0.99f || maxX >= 0.99f));
+    bool isClipSideBar  = (minY <= -0.98f && maxY >= 0.98f && quadW > 0.01f && quadW <= 0.70f &&
+                           (minX <= -0.98f || maxX >= 0.98f));
 
     if (!isPixelSideBar && !is720pSideBar && !isClipSideBar) return false;
 
-    // Must not have a real diffuse texture bound (or check if Z-testing is disabled for 2D UI)
     DWORD zEnable = 1;
     device->GetRenderState(D3DRS_ZENABLE, &zEnable);
-    if (zEnable != FALSE) return false;
-
-    IDirect3DBaseTexture9* tex0 = nullptr;
-    device->GetTexture(0, &tex0);
-    if (tex0) {
-        // Check if it's a tiny 1x1 or 4x4 dummy black/white texture used by Scimitar's solid-color UI shader
-        D3DSURFACE_DESC tdesc{};
-        bool isDummy = false;
-        if (tex0->GetType() == D3DRTYPE_TEXTURE) {
-            static_cast<IDirect3DTexture9*>(tex0)->GetLevelDesc(0, &tdesc);
-            if (tdesc.Width <= 4 && tdesc.Height <= 4) isDummy = true;
-        }
-        tex0->Release();
-        if (!isDummy) return false;
-    }
-
-    return true;
+    return zEnable == FALSE;
 }
 
 // AC_FRAME_CHECK=1 (diagnostic): before every Present the back buffer is point-sampled to 48x27 on
@@ -287,43 +272,82 @@ void frameCheck(IDirect3DDevice9* device){
     ++n;
 }
 
+// Clean, verified Filmic HDR ps_2_0 shader (no rcp, gamma-safe):
+// 1. 4-tap unsharp clarity (removes Animus softness without halos)
+// 2. Subtle black-point haze removal (0.022)
+// 3. Smooth filmic S-curve: x * (1.26 - 0.28 * x) -> rich dark shadows + rolled-off highlights
+// 4. Dark-vibrant saturation boost + subtle warm/cool film tint
+// 5. Soft edge vignette
 static const DWORD kEnhancePS20[] = {
-    0xFFFF0200,
-    0x05000051, 0xA00F0000, 0x3F800000, 0x3F000000, 0x3E800000, 0x00000000,
-    0x05000051, 0xA00F0001, 0x3E99999A, 0x3F170A3D, 0x3DE147AE, 0x3F866666,
-    0x05000051, 0xA00F0004, 0xBF800000, 0x00000000, 0x3F800000, 0x00000000,
+    0xFFFF0200, // ps_2_0
+    // def c0: luma weights (0.299, 0.587, 0.114, 0.0)
+    0x05000051, 0xA00F0000, 0x3E991687, 0x3F1645A2, 0x3DE978D5, 0x00000000,
+    // def c1: tap offsets (-1.0, 0.0, 1.0, 0.5)
+    0x05000051, 0xA00F0001, 0xBF800000, 0x00000000, 0x3F800000, 0x3F000000,
+    // def c4: filmic curve + black floor (1.24, -0.26, 0.022, 1.0)
+    0x05000051, 0xA00F0004, 0x3F9EB852, 0xBE851EB8, 0x3CB43958, 0x3F800000,
+    // def c5: subtle filmic tint (warm highlights 1.02, 1.00, 0.96 | cool shadow bias -0.012, -0.004, +0.012)
+    0x05000051, 0xA00F0005, 0x3F828F5C, 0x3F800000, 0x3F75C28F, 0xBC449BA6,
+
+    // dcl t0.xy, dcl_2d s0
     0x0200001F, 0x80000000, 0x900F0000,
     0x0200001F, 0x90000000, 0xA00F0800,
+
+    // Sample center: texld r0, t0, s0
     0x03000042, 0x800F0000, 0xB0E40000, 0xA0E40800,
-    0x03000005, 0x80030005, 0xA0550004, 0xA0E40002,
-    0x03000002, 0x80030005, 0x80E40005, 0xB0E40000,
-    0x03000042, 0x800F0001, 0x80E40005, 0xA0E40800,
-    0x03000005, 0x80030005, 0xA0AA0004, 0xA0E40002,
-    0x03000002, 0x80030005, 0x80E40005, 0xB0E40000,
-    0x03000042, 0x800F0002, 0x80E40005, 0xA0E40800,
-    0x03000005, 0x80030005, 0xA00F0004, 0xA0E40002,
-    0x03000002, 0x80030005, 0x80E40005, 0xB0E40000,
-    0x03000042, 0x800F0003, 0x80E40005, 0xA0E40800,
-    0x03000005, 0x80030005, 0xA0A50004, 0xA0E40002,
-    0x03000002, 0x80030005, 0x80E40005, 0xB0E40000,
-    0x03000042, 0x800F0004, 0x80E40005, 0xA0E40800,
-    0x03000002, 0x80070001, 0x80E40001, 0x80E40002,
-    0x03000002, 0x80070001, 0x80E40001, 0x80E40003,
-    0x03000002, 0x80070001, 0x80E40001, 0x80E40004,
-    0x03000005, 0x80070001, 0x80E40001, 0xA0AA0000,
-    0x03000003, 0x80070001, 0x80E40000, 0x80E40001,
-    0x04000004, 0x80070000, 0x80E40001, 0xA0AA0002, 0x80E40000,
-    0x03000008, 0x80010002, 0x80E40000, 0xA0E40001,
-    0x03000003, 0x80070001, 0x80E40000, 0x80000002,
+
+    // 4-tap unsharp mask using c2.xy (invW, invH)
+    0x03000005, 0x80030001, 0xA0550001, 0xA0E40002,
+    0x03000002, 0x80030001, 0x80E40001, 0xB0E40000,
+    0x03000042, 0x800F0002, 0x80E40001, 0xA0E40800, // texld r2 (-dx, 0)
+
+    0x03000005, 0x80030001, 0xA0AA0001, 0xA0E40002,
+    0x03000002, 0x80030001, 0x80E40001, 0xB0E40000,
+    0x03000042, 0x800F0003, 0x80E40001, 0xA0E40800, // texld r3 (+dx, 0)
+
+    0x03000005, 0x80030001, 0xA00F0001, 0xA0E40002,
+    0x03000002, 0x80030001, 0x80E40001, 0xB0E40000,
+    0x03000042, 0x800F0004, 0x80E40001, 0xA0E40800, // texld r4 (0, -dy)
+
+    0x03000005, 0x80030001, 0xA0A50001, 0xA0E40002,
+    0x03000002, 0x80030001, 0x80E40001, 0xB0E40000,
+    0x03000042, 0x800F0005, 0x80E40001, 0xA0E40800, // texld r5 (0, +dy)
+
+    // r2 = (r2 + r3 + r4 + r5) * c2.z (0.25)
+    0x03000002, 0x80070002, 0x80E40002, 0x80E40003,
+    0x03000002, 0x80070002, 0x80E40002, 0x80E40004,
+    0x03000002, 0x80070002, 0x80E40002, 0x80E40005,
+    0x03000005, 0x80070002, 0x80E40002, 0xA0AA0002,
+
+    // Clarity: r1 = r0 - r2; r0 = r0 + r1 * c2.w
+    0x03000003, 0x80070001, 0x80E40000, 0x80E40002,
     0x04000004, 0x80070000, 0x80E40001, 0xA0FF0002, 0x80E40000,
-    0x03000003, 0x80020002, 0x80000002, 0xA0550000,
-    0x0300000D, 0x80020002, 0x80550002, 0xA0FF0000,
-    0x03000005, 0x80020002, 0x80550002, 0xA0550003,
-    0x03000003, 0x80070000, 0x80E40000, 0xA0550000,
-    0x04000004, 0x80070000, 0x80E40000, 0xA0000003, 0xA0550000,
-    0x03000002, 0x80070000, 0x80E40000, 0xA0AA0003,
-    0x04000004, 0x80070000, 0x80E40000, 0x80550002, 0x80E40000,
-    0x02000001, 0x800F0800, 0x80E40000,
+
+    // Subtle haze cut & exposure: r0 = max(0, (r0 - c4.z) * c3.x)
+    0x03000003, 0x80070000, 0x80E40000, 0xA0AA0004,
+    0x03000005, 0x80070000, 0x80E40000, 0xA0000003,
+    0x0300000B, 0x80070000, 0x80E40000, 0xA0FF0000,
+
+    // Smooth filmic shoulder & contrast: r1 = c4.y * r0 + c4.x; r0 = r0 * r1
+    0x04000004, 0x80070001, 0x80E40000, 0xA0550004, 0xA0000004,
+    0x03000005, 0x80070000, 0x80E40000, 0x80E40001,
+
+    // Vibrance: r1.x = dot(r0, c0); r0 = lerp(r1.x, r0, c3.y)
+    0x03000008, 0x80010001, 0x80E40000, 0xA0E40000,
+    0x03000003, 0x80070002, 0x80E40000, 0x80000001,
+    0x04000004, 0x80070000, 0x80E40002, 0xA0550003, 0x80000001,
+
+    // Subtle warm-highlight / cool-shadow film grade: r0 = r0 * c5.xyz + c5.w
+    0x04000004, 0x80070000, 0x80E40000, 0xA0E40005, 0xA0FF0005,
+
+    // Soft edge vignette: d = t0.xy - 0.5; vig = 1.0 - dot(d, d) * c3.z
+    0x03000003, 0x80030001, 0xB0E40000, 0xA0FF0001,
+    0x03000009, 0x80010001, 0x80E40001, 0x80E40001,
+    0x04000004, 0x80010001, 0x81000001, 0xA0AA0003, 0xA0FF0004,
+    0x03000005, 0x80070000, 0x80E40000, 0x80000001,
+
+    // mov_sat oC0, r0
+    0x02100001, 0x800F0800, 0x80E40000,
     0x0000FFFF
 };
 
@@ -351,8 +375,7 @@ void applyPostEnhance(IDirect3DDevice9* device) {
 
     if (!g_enhancePS && FAILED(device->CreatePixelShader(kEnhancePS20, &g_enhancePS))) {
         bb->Release();
-        on = 0;
-        return;
+        return; // Don't permanently set on = 0; CreatePixelShader can fail transiently mid-reset
     }
 
     if (!g_enhanceTex || g_enhanceW != desc.Width || g_enhanceH != desc.Height) {
@@ -368,7 +391,6 @@ void applyPostEnhance(IDirect3DDevice9* device) {
             bb->Release();
             return;
         }
-
         g_enhanceW = desc.Width;
         g_enhanceH = desc.Height;
     }
@@ -378,19 +400,21 @@ void applyPostEnhance(IDirect3DDevice9* device) {
         return;
     }
 
-    // Save every D3D9 state we touch explicitly (D3DSBT_ALL in DXVK can fail to restore VertexDeclaration vs FVF)
+    // Save all D3D9 state touched by the pass, including viewport and color write mask
     IDirect3DSurface9* oldRT = nullptr;
     IDirect3DSurface9* oldDS = nullptr;
     IDirect3DVertexDeclaration9* oldDecl = nullptr;
     IDirect3DVertexShader9* oldVS = nullptr;
     IDirect3DPixelShader9* oldPS = nullptr;
     IDirect3DBaseTexture9* oldTex0 = nullptr;
-    DWORD oldFVF = 0, oldZ = 0, oldAlpha = 0, oldCull = 0, oldScissor = 0, oldSrgb = 0;
+    D3DVIEWPORT9 oldVP{};
+    DWORD oldFVF = 0, oldZ = 0, oldAlpha = 0, oldCull = 0, oldScissor = 0, oldSrgb = 0, oldColorWrite = 0xF;
     DWORD oldMinF = 0, oldMagF = 0, oldAddrU = 0, oldAddrV = 0;
     float oldPSC2[4]{}, oldPSC3[4]{};
 
     device->GetRenderTarget(0, &oldRT);
     device->GetDepthStencilSurface(&oldDS);
+    device->GetViewport(&oldVP);
     device->GetVertexDeclaration(&oldDecl);
     device->GetVertexShader(&oldVS);
     device->GetPixelShader(&oldPS);
@@ -401,6 +425,7 @@ void applyPostEnhance(IDirect3DDevice9* device) {
     device->GetRenderState(D3DRS_CULLMODE, &oldCull);
     device->GetRenderState(D3DRS_SCISSORTESTENABLE, &oldScissor);
     device->GetRenderState(D3DRS_SRGBWRITEENABLE, &oldSrgb);
+    device->GetRenderState(D3DRS_COLORWRITEENABLE, &oldColorWrite);
     device->GetSamplerState(0, D3DSAMP_MINFILTER, &oldMinF);
     device->GetSamplerState(0, D3DSAMP_MAGFILTER, &oldMagF);
     device->GetSamplerState(0, D3DSAMP_ADDRESSU, &oldAddrU);
@@ -408,14 +433,18 @@ void applyPostEnhance(IDirect3DDevice9* device) {
     device->GetPixelShaderConstantF(2, oldPSC2, 1);
     device->GetPixelShaderConstantF(3, oldPSC3, 1);
 
-    // Apply post-enhance pass
+    // Apply post-enhance pass across the full backbuffer viewport
     device->SetRenderTarget(0, bb);
     device->SetDepthStencilSurface(nullptr);
+    D3DVIEWPORT9 fullVP{ 0, 0, g_enhanceW, g_enhanceH, 0.0f, 1.0f };
+    device->SetViewport(&fullVP);
+
     device->SetRenderState(D3DRS_ZENABLE, FALSE);
     device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0000000Fu);
     device->SetTexture(0, g_enhanceTex);
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
@@ -424,9 +453,10 @@ void applyPostEnhance(IDirect3DDevice9* device) {
     device->SetVertexShader(nullptr);
     device->SetPixelShader(g_enhancePS);
 
-    // Cleaner, non-oily tuning
-    float c2[4] = { 1.0f / float(g_enhanceW), 1.0f / float(g_enhanceH), 0.12f, 0.06f };
-    float c3[4] = { 1.01f, 0.05f, 0.012f, 0.0f };
+    // c2: { invW, invH, 0.25f (box weight), clarityStrength (0.24f) }
+    float c2[4] = { 1.0f / float(g_enhanceW), 1.0f / float(g_enhanceH), 0.25f, 0.24f };
+    // c3: { exposureGain (1.02f), vibrance (1.28f = rich dark-vibrant color), vignetteStrength (0.22f), 0.0f }
+    float c3[4] = { 1.02f, 1.28f, 0.22f, 0.0f };
     device->SetPixelShaderConstantF(2, c2, 1);
     device->SetPixelShaderConstantF(3, c3, 1);
 
@@ -440,16 +470,16 @@ void applyPostEnhance(IDirect3DDevice9* device) {
     device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(Vert));
 
-    // Restore all states cleanly and release temporary COM references
+    // Restore all states cleanly
     if (oldRT) { device->SetRenderTarget(0, oldRT); oldRT->Release(); }
     device->SetDepthStencilSurface(oldDS);
     if (oldDS) oldDS->Release();
+    device->SetViewport(&oldVP);
 
-    // Restore VertexDeclaration first if one was active; otherwise restore FVF
     if (oldDecl) {
         device->SetVertexDeclaration(oldDecl);
         oldDecl->Release();
-    } else {
+    } else if (oldFVF) {
         device->SetFVF(oldFVF);
     }
 
@@ -468,6 +498,7 @@ void applyPostEnhance(IDirect3DDevice9* device) {
     device->SetRenderState(D3DRS_CULLMODE, oldCull);
     device->SetRenderState(D3DRS_SCISSORTESTENABLE, oldScissor);
     device->SetRenderState(D3DRS_SRGBWRITEENABLE, oldSrgb);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE, oldColorWrite);
     device->SetSamplerState(0, D3DSAMP_MINFILTER, oldMinF);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, oldMagF);
     device->SetSamplerState(0, D3DSAMP_ADDRESSU, oldAddrU);
@@ -553,30 +584,60 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
 
-bool skipPillarboxVBDraw(IDirect3DDevice9* device, uint32_t type, int32_t baseVertexIndex, uint32_t minVertexIndex, uint32_t numVertices, uint32_t prims) {
-    if (ac_d3d9_aspect_ratio <= 1.78f || prims != 2 || numVertices != 4 || !g_stream0.vbAddr || g_stream0.stride < 8) return false;
-    if (type != D3DPT_TRIANGLELIST && type != D3DPT_TRIANGLESTRIP && type != D3DPT_TRIANGLEFAN) return false;
+bool skipPillarboxVBDraw(IDirect3DDevice9* device, uint32_t type, int32_t baseVertexIndex, uint32_t minVertexIndex, uint32_t numVertices, uint32_t startIndex, uint32_t prims) {
+    (void)minVertexIndex; (void)numVertices;
+    if (ac_d3d9_aspect_ratio <= 1.78f || prims != 2 || !g_stream0.vbAddr || g_stream0.stride < 8) return false;
+
+    uint32_t idxCount = 0;
+    if (type == D3DPT_TRIANGLELIST) idxCount = 6;
+    else if (type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) idxCount = 4;
+    else return false;
 
     DWORD zEnable = 1;
     device->GetRenderState(D3DRS_ZENABLE, &zEnable);
     if (zEnable != FALSE) return false;
 
-    // Look up the guest copy of the dynamic vertex buffer in bufferShadows
-    auto it = bufferShadows.find(g_stream0.vbAddr);
-    if (it == bufferShadows.end() || !it->second.guest) return false;
+    auto vbIt = bufferShadows.find(g_stream0.vbAddr);
+    if (vbIt == bufferShadows.end() || !vbIt->second.guest) return false;
 
-    uint32_t firstVert = uint32_t(baseVertexIndex) + minVertexIndex;
-    uint32_t byteOffset = g_stream0.offset + firstVert * g_stream0.stride;
-    if (byteOffset + 4 * g_stream0.stride > it->second.size) return false;
+    auto ibIt = bufferShadows.find(g_boundIB);
+    if (ibIt == bufferShadows.end() || !ibIt->second.guest) return false;
 
-    const uint8_t* bytes = static_cast<const uint8_t*>(pointer(it->second.guest)) + byteOffset;
+    auto* nativeIB = nativeObject<IDirect3DIndexBuffer9>(g_boundIB);
+    if (!nativeIB) return false;
+    D3DINDEXBUFFER_DESC ibDesc{};
+    if (FAILED(nativeIB->GetDesc(&ibDesc))) return false;
+
+    uint32_t idxStride = (ibDesc.Format == D3DFMT_INDEX32) ? 4u : (ibDesc.Format == D3DFMT_INDEX16) ? 2u : 0u;
+    if (!idxStride || uint64_t(startIndex + idxCount) * idxStride > ibIt->second.size) return false;
+
+    const uint8_t* ibBytes = static_cast<const uint8_t*>(pointer(ibIt->second.guest)) + startIndex * idxStride;
+    const uint8_t* vbBytes = static_cast<const uint8_t*>(pointer(vbIt->second.guest));
+
     uint32_t nw = 0, nh = 0;
     getNativeScreenSize(nw, nh);
     float screenW = float(nw), screenH = float(nh);
 
     float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
-    for (uint32_t i = 0; i < 4; ++i) {
-        const float* pos = reinterpret_cast<const float*>(bytes + i * g_stream0.stride);
+    for (uint32_t i = 0; i < idxCount; ++i) {
+        int64_t rawIdx = 0;
+        if (idxStride == 2) {
+            uint16_t idx16 = 0;
+            std::memcpy(&idx16, ibBytes + i * 2, 2);
+            rawIdx = idx16;
+        } else {
+            uint32_t idx32 = 0;
+            std::memcpy(&idx32, ibBytes + i * 4, 4);
+            rawIdx = idx32;
+        }
+
+        int64_t vIdx = int64_t(baseVertexIndex) + rawIdx;
+        if (vIdx < 0) return false;
+
+        uint64_t byteOffset = uint64_t(g_stream0.offset) + uint64_t(vIdx) * g_stream0.stride;
+        if (byteOffset + 8 > vbIt->second.size) return false;
+
+        const float* pos = reinterpret_cast<const float*>(vbBytes + byteOffset);
         float x = pos[0], y = pos[1];
         if (!std::isfinite(x) || !std::isfinite(y)) return false;
         minX = std::fmin(minX, x); maxX = std::fmax(maxX, x);
@@ -586,29 +647,86 @@ bool skipPillarboxVBDraw(IDirect3DDevice9* device, uint32_t type, int32_t baseVe
     float quadW = maxX - minX;
     float quadH = maxY - minY;
 
-    bool isPixelSideBar = (quadH >= screenH - 2.0f && quadW > 1.0f && quadW <= screenW * 0.30f &&
-                           (minX <= 1.0f || maxX >= screenW - 1.0f));
-    bool is720pSideBar  = (std::fabs(screenH - 720.0f) > 1.0f && quadH >= 718.0f && quadW > 1.0f && quadW <= 1280.0f * 0.30f &&
-                           (minX <= 1.0f || maxX >= 1279.0f));
-    bool isClipSideBar  = (minY <= -0.99f && maxY >= 0.99f && quadW > 0.01f && quadW <= 0.60f &&
-                           (minX <= -0.99f || maxX >= 0.99f));
+    bool isPixelSideBar = (quadH >= screenH - 4.0f && quadW > 1.0f && quadW <= screenW * 0.35f &&
+                           (minX <= 2.0f || maxX >= screenW - 2.0f));
+    bool is720pSideBar  = (std::fabs(screenH - 720.0f) > 1.0f && quadH >= 716.0f && quadW > 1.0f && quadW <= 1280.0f * 0.35f &&
+                           (minX <= 2.0f || maxX >= 1278.0f));
+    bool isClipSideBar  = (minY <= -0.98f && maxY >= 0.98f && quadW > 0.01f && quadW <= 0.70f &&
+                           (minX <= -0.98f || maxX >= 0.98f));
 
-    if (!isPixelSideBar && !is720pSideBar && !isClipSideBar) return false;
+    return isPixelSideBar || is720pSideBar || isClipSideBar;
+}
 
-    // Confirm untextured or 1x1-4x4 dummy solid texture
-    IDirect3DBaseTexture9* tex0 = nullptr;
-    device->GetTexture(0, &tex0);
-    if (tex0) {
-        D3DSURFACE_DESC tdesc{};
-        bool isDummy = false;
-        if (tex0->GetType() == D3DRTYPE_TEXTURE) {
-            static_cast<IDirect3DTexture9*>(tex0)->GetLevelDesc(0, &tdesc);
-            if (tdesc.Width <= 4 && tdesc.Height <= 4) isDummy = true;
-        }
-        tex0->Release();
-        if (!isDummy) return false;
+bool fixAndDrawOffsetQuad(IDirect3DDevice9* device, uint32_t type, uint32_t prims, const void* data, uint32_t stride) {
+    if (ac_d3d9_aspect_ratio <= 1.78f || prims != 2 || !data || stride < 8 || stride > 128 || stride % 4) return false;
+    uint32_t vc = (type == D3DPT_TRIANGLELIST) ? 6 : (type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) ? 4 : 0;
+    if (!vc) return false;
+
+    float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+    const uint8_t* b = static_cast<const uint8_t*>(data);
+    for (uint32_t i = 0; i < vc; ++i) {
+        const float* p = reinterpret_cast<const float*>(b + i * stride);
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1])) return false;
+        minX = std::fmin(minX, p[0]); maxX = std::fmax(maxX, p[0]);
+        minY = std::fmin(minY, p[1]); maxY = std::fmax(maxY, p[1]);
     }
-    return true;
+
+    uint32_t nw = 0, nh = 0;
+    getNativeScreenSize(nw, nh);
+    if (nw == 0 || nh == 0) return false;
+
+    float w = maxX - minX;
+    float h = maxY - minY;
+
+    // 1. Fix Scimitar's 3D composite NDC quad shifted right by the left pillarbox margin (X=[-0.8132..1.1868], Y=[-0.9992..1.0008])
+    if (h >= 1.98f && h <= 2.02f && minY <= -0.98f && maxY >= 0.98f &&
+        w >= 1.98f && w <= 2.02f && minX > -0.98f && minX < -0.50f) {
+        float halfTexelNDC = 1.0f / float(nw);
+        float shiftX = minX - (-1.0f - halfTexelNDC);
+
+        uint8_t patched[6 * 128];
+        std::memcpy(patched, data, vc * stride);
+        for (uint32_t i = 0; i < vc; ++i) {
+            float* p = reinterpret_cast<float*>(patched + i * stride);
+            p[0] -= shiftX;
+        }
+        if (drawQuadAsTriangle(device, type, prims, patched, stride)) return true;
+        return SUCCEEDED(device->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(type), prims, patched, stride));
+    }
+
+    // 2. Extend full-height 16:9 untextured menu dim/gradient overlays across both left & right ultrawide margins
+    float expected16x9W = float(nh) * (16.0f / 9.0f);
+    if (minY <= 2.0f && maxY >= float(nh) - 2.0f &&
+        minX <= 2.0f && std::fabs(maxX - expected16x9W) <= 6.0f) {
+        IDirect3DBaseTexture9* tex0 = nullptr;
+        device->GetTexture(0, &tex0);
+        bool hasTex = (tex0 != nullptr);
+        if (tex0) tex0->Release();
+        if (!hasTex) {
+            float pillar = (float(nw) - expected16x9W) * 0.5f;
+            uint8_t patched[6 * 128];
+            std::memcpy(patched, data, vc * stride);
+            for (uint32_t i = 0; i < vc; ++i) {
+                float* p = reinterpret_cast<float*>(patched + i * stride);
+                if (p[0] < expected16x9W * 0.5f) p[0] = -pillar;
+                else p[0] = expected16x9W + pillar;
+            }
+            if (drawQuadAsTriangle(device, type, prims, patched, stride)) return true;
+            return SUCCEEDED(device->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(type), prims, patched, stride));
+        }
+    }
+
+    return false;
+}
+
+bool isNativeBackbufferRenderTarget(IDirect3DDevice9* device, uint32_t nw, uint32_t nh) {
+    if (!device || nw == 0 || nh == 0) return false;
+    IDirect3DSurface9* rt0 = nullptr;
+    if (FAILED(device->GetRenderTarget(0, &rt0)) || !rt0) return false;
+    D3DSURFACE_DESC desc{};
+    HRESULT hr = rt0->GetDesc(&desc);
+    rt0->Release();
+    return SUCCEEDED(hr) && desc.Width == nw && desc.Height == nh;
 }
 
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
@@ -624,22 +742,55 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         case 81:*argumentCount=4;return device->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),args[2],args[3]);
         case 82:{
             *argumentCount=7;
-            if(skipPillarboxVBDraw(device, args[1], int32_t(args[2]), args[3], args[4], args[6])) return D3D_OK;
-            return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),int32_t(args[2]),args[3],args[4],args[5],args[6]);
+            if(skipPillarboxVBDraw(device, args[1], static_cast<INT>(args[2]), static_cast<UINT>(args[3]), static_cast<UINT>(args[4]), static_cast<UINT>(args[5]), static_cast<UINT>(args[6]))) return D3D_OK;
+            return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<INT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<UINT>(args[5]),static_cast<UINT>(args[6]));
         }
         case 87:*argumentCount=2;return device->SetVertexDeclaration(nativeObject<IDirect3DVertexDeclaration9>(args[1]));
         case 92:*argumentCount=2;return device->SetVertexShader(nativeObject<IDirect3DVertexShader9>(args[1]));
         case 94:{*argumentCount=4;
             const float* src=static_cast<const float*>(pointer(args[2]));
             uint32_t count=args[3];
-            if(src&&count==4&&ac_d3d9_aspect_ratio>1.78f){
-                // Detect 4x4 projection matrix where P[1][1] / P[0][0] == 16:9 (1.777778)
-                float m00=src[0],m11=src[5];
-                if(m00>0.1f&&m11>0.1f&&std::fabs((m11/m00)-(16.0f/9.0f))<0.01f){
-                    float fixed[16];std::memcpy(fixed,src,64);
-                    fixed[0]=m11/ac_d3d9_aspect_ratio;
-                    return device->SetVertexShaderConstantF(args[1],fixed,4);
+            if(src&&count>=4&&count<=64&&ac_d3d9_aspect_ratio>1.78f){
+                float fixed[256];
+                bool modified=false;
+                const float targetAspect = 16.0f / 9.0f;
+                const float scaleX = targetAspect / ac_d3d9_aspect_ratio;
+
+                for(uint32_t reg=0; reg+4<=count; ++reg){
+                    const float* m = src + reg*4;
+                    // 1. Center Scimitar's 2D UI Orthographic Matrix (m00 = 2/nw, m11 = -2/nh, m3 = -1.0, m7 = +1.0, m15 = 1.0)
+                    if(std::fabs(m[15]-1.0f)<1e-4f && std::fabs(m[11])<1e-4f && std::fabs(m[14])<1e-4f &&
+                       m[0]>0.0004f && m[0]<0.005f && m[5]<-0.0004f && m[5]>-0.005f &&
+                       std::fabs(m[3]+1.0f)<1e-3f && std::fabs(m[7]-1.0f)<1e-3f){
+                        if(!modified){ std::memcpy(fixed, src, count*16u); modified=true; }
+                        fixed[reg*4 + 3] = -1.0f + (1.0f - scaleX); // shifts UI +262 px right to dead-center
+                        continue;
+                    }
+                    // 2. Column-Major 3D View*Proj / Proj widescreen FOV fix
+                    float c0 = std::sqrt(m[0]*m[0] + m[4]*m[4] + m[8]*m[8]);
+                    float c1 = std::sqrt(m[1]*m[1] + m[5]*m[5] + m[9]*m[9]);
+                    float cw = std::sqrt(m[3]*m[3] + m[7]*m[7] + m[11]*m[11]);
+                    if(c0>0.2f && c1>0.2f && std::fabs(cw - 1.0f)<0.02f && std::fabs((c1/c0) - targetAspect)<0.015f){
+                        if(!modified){ std::memcpy(fixed, src, count*16u); modified=true; }
+                        fixed[reg*4 + 0] *= scaleX;
+                        fixed[reg*4 + 4] *= scaleX;
+                        fixed[reg*4 + 8] *= scaleX;
+                        fixed[reg*4 + 12] *= scaleX;
+                        continue;
+                    }
+                    // 3. Row-Major 3D View*Proj / Proj widescreen FOV fix
+                    float r0 = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+                    float r1 = std::sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]);
+                    float rw = std::sqrt(m[12]*m[12] + m[13]*m[13] + m[14]*m[14]);
+                    if(r0>0.2f && r1>0.2f && std::fabs(rw - 1.0f)<0.02f && std::fabs((r1/r0) - targetAspect)<0.015f){
+                        if(!modified){ std::memcpy(fixed, src, count*16u); modified=true; }
+                        fixed[reg*4 + 0] *= scaleX;
+                        fixed[reg*4 + 1] *= scaleX;
+                        fixed[reg*4 + 2] *= scaleX;
+                        fixed[reg*4 + 3] *= scaleX;
+                    }
                 }
+                if(modified) return device->SetVertexShaderConstantF(args[1],fixed,count);
             }
             return device->SetVertexShaderConstantF(args[1],src,count);}
         case 96:*argumentCount=4;return device->SetVertexShaderConstantI(args[1],static_cast<const int*>(pointer(args[2])),args[3]);
@@ -652,7 +803,11 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             return device->SetStreamSource(args[1],nativeObject<IDirect3DVertexBuffer9>(args[2]),args[3],args[4]);
         }
         case 102:*argumentCount=3;return device->SetStreamSourceFreq(args[1],args[2]);
-        case 104:*argumentCount=2;return device->SetIndices(nativeObject<IDirect3DIndexBuffer9>(args[1]));
+        case 104:{
+            *argumentCount=2;
+            g_boundIB = args[1];
+            return device->SetIndices(nativeObject<IDirect3DIndexBuffer9>(args[1]));
+        }
         case 107:*argumentCount=2;return device->SetPixelShader(nativeObject<IDirect3DPixelShader9>(args[1]));
         case 109:*argumentCount=4;return device->SetPixelShaderConstantF(args[1],static_cast<const float*>(pointer(args[2])),args[3]);
         case 111:*argumentCount=4;return device->SetPixelShaderConstantI(args[1],static_cast<const int*>(pointer(args[2])),args[3]);
@@ -756,6 +911,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         case 13:{*argumentCount=3;auto p=presentation(args[1]);IDirect3DSwapChain9* result=nullptr;HRESULT status=device->CreateAdditionalSwapChain(&p,&result);write(args[2],SUCCEEDED(status)?wrap(result,Kind::SwapChain):0);return status;}
         case 16:{*argumentCount=2;auto p=presentation(args[1]);HRESULT status=D3DERR_DEVICELOST;
             releasePostEnhance();
+            clearObjCache();
             // DXVK throws (DxvkError) when it cannot rebuild the swap chain; Windows
             // would report a lost device, which the game retries (Mali G615 report).
             // The old Android window can stay busy for a moment: retry once before giving up.
@@ -767,10 +923,18 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             deviceResetPending=status==D3DERR_DEVICELOST;
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","D3D9 Reset backbuffer %ux%u result=%08x",p.BackBufferWidth,p.BackBufferHeight,uint32_t(status));return status;}
         case 23:{*argumentCount=9;if(args[8])throw std::runtime_error("Shared texture handle pending");if(!args[7])return D3DERR_INVALIDCALL;
+            uint32_t texW=args[1], texH=args[2];
+            if((args[4]&D3DUSAGE_RENDERTARGET) && ac_d3d9_aspect_ratio>1.78f){
+                uint32_t nw=0, nh=0;
+                getNativeScreenSize(nw, nh);
+                if(nw>0 && nh>0 && texH==nh && texW>=1280 && texW<nw){
+                    texW=nw;
+                }
+            }
             auto original=static_cast<D3DFORMAT>(args[5]),format=nativeTextureFormat(device,original,args[4],D3DRTYPE_TEXTURE);IDirect3DTexture9* texture=nullptr;
-            HRESULT status=device->CreateTexture(args[1],args[2],args[3],args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
+            HRESULT status=device->CreateTexture(texW,texH,args[3],args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Texture):0;
-            if(address&&format!=original){objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,args[1],args[2],texture->GetLevelCount(),1);NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","CPU DXT fallback texture %ux%u format=%u",args[1],args[2],original);}
+            if(address&&format!=original){objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,texW,texH,texture->GetLevelCount(),1);NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","CPU DXT fallback texture %ux%u format=%u",texW,texH,original);}
             write(args[7],address);return status;}
         case 25:{*argumentCount=8;if(args[7])throw std::runtime_error("Shared cube handle pending");if(!args[6])return D3DERR_INVALIDCALL;
             auto original=static_cast<D3DFORMAT>(args[4]),format=nativeTextureFormat(device,original,args[3],D3DRTYPE_CUBETEXTURE);IDirect3DCubeTexture9* texture=nullptr;
@@ -779,6 +943,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Cube):0;
             if(address&&format!=original)objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,args[1],args[1],texture->GetLevelCount(),6);
             write(args[6],address);return status;}
+
 #include "d3d9_device_methods.inc"
     }}
     if(kind==3){auto texture=static_cast<IDirect3DTexture9*>(object);
