@@ -66,6 +66,7 @@ struct BoundStream0 {
 uint32_t g_boundIB = 0;
 std::unordered_set<IDirect3DBaseTexture9*> g_blurOrDepthTextures;
 bool g_has3DThisFrame = false;
+uint32_t g_frameCounter = 1;
 inline void clearObjCache(){fastDevAddr=0;fastDev=nullptr;}
 static inline __attribute__((always_inline)) Object* findObject(uint32_t address){
     if(__builtin_expect(!address,0))return nullptr;
@@ -502,11 +503,77 @@ bool isNativeBackbufferRenderTarget(IDirect3DDevice9* device, uint32_t nw, uint3
 }
 
 bool shouldSkipGameplayBlur(IDirect3DDevice9* device) {
-    if (!g_has3DThisFrame && device) {
-        DWORD zEnable = 0;
-        device->GetRenderState(D3DRS_ZENABLE, &zEnable);
-        if (zEnable != FALSE) g_has3DThisFrame = true;
+    if (!device) return false;
+
+    IDirect3DSurface9* rt0 = nullptr;
+    D3DSURFACE_DESC rtd{};
+    if (FAILED(device->GetRenderTarget(0, &rt0)) || !rt0)
+        return false;
+    rt0->GetDesc(&rtd);
+
+    // Shadow maps (4096x1024) only run in 3D gameplay/cutscenes—never in menus or Profile Select.
+    if (rtd.Width >= 2048 && rtd.Height == 1024) {
+        g_has3DThisFrame = true;
+        rt0->Release();
+        return false;
     }
+
+    // Never touch menus, Profile Select, or Start transitions where no shadow maps ran this frame
+    if (!g_has3DThisFrame) {
+        rt0->Release();
+        return false;
+    }
+
+    uint32_t nw = 0, nh = 0;
+    getNativeScreenSize(nw, nh);
+
+    // 1. Record Scimitar's quarter-res 16:9 gameplay blur buffer (568x320 / nh/4) and skip rendering into it
+    if (nh > 0 && rtd.Height == (nh / 4u) && rtd.Width < nw) {
+        IDirect3DTexture9* parentTex = nullptr;
+        if (SUCCEEDED(rt0->GetContainer(IID_IDirect3DTexture9, reinterpret_cast<void**>(&parentTex))) && parentTex) {
+            g_blurOrDepthTextures.insert(parentTex);
+            parentTex->Release();
+        }
+        rt0->Release();
+        return true;
+    }
+
+    bool isBackbuffer = (rtd.Width == nw && rtd.Height == nh);
+    rt0->Release();
+
+    if (!isBackbuffer || g_blurOrDepthTextures.empty())
+        return false;
+
+    // 2. When the final composite draws onto the 2800x1280 backbuffer (zWrite == 0):
+    //    Replace the blurry 568x320 texture on stage 1 with the sharp 2800x1280 scene texture from stage 0
+    //    and let the draw run normally so every frame updates cleanly without freezing or flickering.
+    DWORD zWrite = 1;
+    device->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite);
+    if (zWrite == FALSE) {
+        IDirect3DBaseTexture9* t0 = nullptr;
+        IDirect3DBaseTexture9* t1 = nullptr;
+        device->GetTexture(0, &t0);
+        device->GetTexture(1, &t1);
+
+        bool t0IsBlur = (t0 && g_blurOrDepthTextures.find(t0) != g_blurOrDepthTextures.end());
+        bool t1IsBlur = (t1 && g_blurOrDepthTextures.find(t1) != g_blurOrDepthTextures.end());
+
+        if (t1IsBlur && t0 && !t0IsBlur) {
+            device->SetTexture(1, t0);
+            if (t0) t0->Release();
+            if (t1) t1->Release();
+            return false;
+        }
+        if (t0IsBlur && (!t1 || t1IsBlur)) {
+            if (t0) t0->Release();
+            if (t1) t1->Release();
+            return true;
+        }
+
+        if (t0) t0->Release();
+        if (t1) t1->Release();
+    }
+
     return false;
 }
 
@@ -788,6 +855,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     // DXVK recreates its presenter while keeping the game's device/resources.
     if(__builtin_expect((kind==2&&method==17)||(kind==13&&method==3),0)){
         g_has3DThisFrame = false;
+        ++g_frameCounter;
         *argumentCount=kind==2?5:6;auto window=dxvkAndroidGetWindowHandle();
         if(!window||deviceResetPending)return D3DERR_DEVICELOST;
         auto source=static_cast<const RECT*>(pointer(args[1])),destination=static_cast<const RECT*>(pointer(args[2]));
@@ -904,12 +972,6 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             }
             auto original=static_cast<D3DFORMAT>(args[5]),format=nativeTextureFormat(device,original,args[4],D3DRTYPE_TEXTURE);IDirect3DTexture9* texture=nullptr;
             HRESULT status=device->CreateTexture(texW,texH,args[3],args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
-            if(SUCCEEDED(status) && texture && (args[4]&D3DUSAGE_RENDERTARGET)){
-                // Track screen-proportional PostFX render-target textures (ignore square shadow maps)
-                if(texW != texH){
-                    g_blurOrDepthTextures.insert(texture);
-                }
-            }
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Texture):0;
             if(address&&format!=original){objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,texW,texH,texture->GetLevelCount(),1);NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","CPU DXT fallback texture %ux%u format=%u",texW,texH,original);}
             write(args[7],address);return status;}
