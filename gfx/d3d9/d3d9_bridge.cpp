@@ -181,19 +181,17 @@ bool drawQuadAsTriangle(IDirect3DDevice9* device,uint32_t type,uint32_t prims,co
 }
 
 inline void adjustUltrawideRTSize(uint32_t& w, uint32_t& h, uint32_t nw, uint32_t nh) {
-    if (ac_d3d9_aspect_ratio <= 1.78f || nw == 0 || nh == 0 || h < 120)
+    if (ac_d3d9_aspect_ratio <= 1.78f || nw == 0 || nh == 0)
         return;
 
-    // Check if the requested render target has a 16:9 aspect ratio (within ~3% tolerance)
-    uint32_t expected16x9 = (h * 16u + 4u) / 9u;
-    if (std::abs(int(w) - int(expected16x9)) <= std::max<int>(8, int(expected16x9) / 32)) {
-        if (h == nh) {
-            w = nw;
-        } else {
-            float scale = ac_d3d9_aspect_ratio / (16.0f / 9.0f);
-            w = (static_cast<uint32_t>(std::lround(float(w) * scale)) + 1u) & ~1u;
-        }
-    }
+    // Only expand full-res (nh) and half-res (nh/2) 16:9 render targets so bloom aligns
+    // without stretching smaller DOF/blur buffers (which caused random full-screen blur).
+    uint32_t expFull = (nh * 16u + 4u) / 9u;
+    uint32_t expHalf = ((nh / 2u) * 16u + 4u) / 9u;
+    if (h == nh && std::abs(int(w) - int(expFull)) <= 16)
+        w = nw;
+    else if (h == (nh / 2u) && std::abs(int(w) - int(expHalf)) <= 16)
+        w = nw / 2u;
 }
 
 void getNativeScreenSize(uint32_t& outW, uint32_t& outH) {
@@ -712,7 +710,8 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             parameters.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);parameters.MultiSampleQuality=p[5];parameters.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);parameters.hDeviceWindow=window;
             parameters.Windowed=p[8];parameters.EnableAutoDepthStencil=p[9];parameters.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);parameters.Flags=p[11];parameters.FullScreen_RefreshRateInHz=p[12];parameters.PresentationInterval=hostPresentInterval();
             applySgsrMsaa4x(d3d, args[1], parameters);
-            IDirect3DDevice9* device=nullptr;HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4],&parameters,&device);
+            DWORD behaviorFlags = args[4] | D3DCREATE_MULTITHREADED;
+            IDirect3DDevice9* device=nullptr;HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,behaviorFlags,&parameters,&device);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","D3D9 backbuffer %ux%u MSAA=%u CreateDevice result=%08x",parameters.BackBufferWidth,parameters.BackBufferHeight,unsigned(parameters.MultiSampleType),uint32_t(status));
             // Without a device the game carries on and faults later in its own
             // code (PowerVR GE8322 reports): after its retry also fails, stop
@@ -928,6 +927,14 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
         if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+    if(kind==12 && method==7){*argumentCount=4;auto query=static_cast<IDirect3DQuery9*>(object);
+        void* pData=pointer(args[1]);DWORD size=static_cast<DWORD>(args[2]);
+        HRESULT status=query->GetData(pData,size,static_cast<DWORD>(args[3]));
+        if(status==S_OK && query->GetType()==D3DQUERYTYPE_OCCLUSION && pData && size>=sizeof(DWORD)){
+            DWORD* pixels=static_cast<DWORD*>(pData);
+            if(*pixels==0) *pixels=64; // Prevent premature 0-pixel occlusion culling flicker
+        }
+        return status;}
     if(kind==14){auto texture=static_cast<IDirect3DVolumeTexture9*>(object);
         if(method==18){*argumentCount=3;IDirect3DVolume9* volume=nullptr;HRESULT status=texture->GetVolumeLevel(args[1],&volume);uint32_t address=SUCCEEDED(status)?wrap(volume,Kind::Volume):0;if(address)attachTextureSurface(args[0],address);if(args[2])write(args[2],address);return status;}
         if(method==19){*argumentCount=5;return lockVolumeTexture(args[0],args[1],args[2],static_cast<const D3DBOX*>(pointer(args[3])),args[4]);}
