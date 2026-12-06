@@ -249,4 +249,147 @@ replace("src/d3d9/d3d9_device.cpp", '''        m_activeHazardsDS |= 1 << sampler
           Logger::warn(str::format("D3D9: depth buffer sampled by s", samplerIdx, " (", d->Width, "x", d->Height, " fmt ", uint32_t(d->Format), ")"));
         }''')
 replace("src/d3d9/d3d9_device.cpp", '#include "d3d9_device.h"\n', '#include "d3d9_device.h"\n#include <unordered_set>\n')
+# Emulate USCALED/SSCALED vertex attributes (UBYTE4, SHORT2, SHORT4) on Vulkan GPUs
+# whose driver lacks VERTEX_BUFFER_BIT for *_USCALED/*_SSCALED (e.g. Adreno 6xx/7xx stock
+# Qualcomm drivers). Without this, static world meshes (SHORT4) vanish / render black and
+# skinned character bone indices (UBYTE4) read zero/garbage.
+replace("src/d3d9/d3d9_spec_constants.h", "    SamplerDepthMode  = 10,\n  };", "    SamplerDepthMode  = 10,\n    VertexScaledAttrs = 11,\n  };")
+replace("src/dxso/dxso_compiler.h", "    uint32_t                   m_depthSpecConstant;", "    uint32_t                   m_depthSpecConstant;\n    uint32_t                   m_scaledAttrSpecConstant = 0;")
+replace("src/dxso/dxso_compiler.cpp", '''    m_depthSpecConstant = m_module.specConst32(m_module.defIntType(32, 0), 0);
+    m_module.decorateSpecId(m_depthSpecConstant, getSpecId(D3D9SpecConstantId::SamplerDepthMode));
+    m_module.setDebugName(m_depthSpecConstant, "depthSamplers");
+  }''', '''    m_depthSpecConstant = m_module.specConst32(m_module.defIntType(32, 0), 0);
+    m_module.decorateSpecId(m_depthSpecConstant, getSpecId(D3D9SpecConstantId::SamplerDepthMode));
+    m_module.setDebugName(m_depthSpecConstant, "depthSamplers");
+
+    if (m_programInfo.type() == DxsoProgramType::VertexShader) {
+      m_scaledAttrSpecConstant = m_module.specConst32(m_module.defIntType(32, 0), 0);
+      m_module.decorateSpecId(m_scaledAttrSpecConstant, getSpecId(D3D9SpecConstantId::VertexScaledAttrs));
+      m_module.setDebugName(m_scaledAttrSpecConstant, "vertexScaledAttrs");
+    }
+  }''')
+replace("src/dxso/dxso_compiler.cpp", '''      workingReg.id = m_module.opVectorShuffle(getVectorTypeId(workingReg.type),
+        workingReg.id, indexVal.id, 4, indices.data());''', '''      workingReg.id = m_module.opVectorShuffle(getVectorTypeId(workingReg.type),
+        workingReg.id, indexVal.id, 4, indices.data());
+
+      if (m_programInfo.type() == DxsoProgramType::VertexShader && slot < 16 && m_scaledAttrSpecConstant) {
+        const uint32_t u32Type   = m_module.defIntType(32, 0);
+        const uint32_t boolType  = m_module.defBoolType();
+        const uint32_t bvec4Type = m_module.defVectorType(boolType, 4);
+        const uint32_t vec4Type  = getVectorTypeId(workingReg.type);
+        const uint32_t mode      = m_module.opBitFieldUExtract(
+          u32Type, m_scaledAttrSpecConstant, m_module.constu32(slot * 2), m_module.constu32(2));
+
+        auto splatBool = [&](uint32_t b) {
+          std::array<uint32_t, 4> b4 = { b, b, b, b };
+          return m_module.opCompositeConstruct(bvec4Type, 4, b4.data());
+        };
+
+        const uint32_t isUbyte4  = splatBool(m_module.opIEqual(boolType, mode, m_module.constu32(1)));
+        const uint32_t isShort4  = splatBool(m_module.opIEqual(boolType, mode, m_module.constu32(2)));
+        const uint32_t isShort2  = splatBool(m_module.opIEqual(boolType, mode, m_module.constu32(3)));
+        const uint32_t anyScaled = splatBool(m_module.opINotEqual(boolType, mode, m_module.constu32(0)));
+
+        uint32_t scale = m_module.constvec4f32(1.0f, 1.0f, 1.0f, 1.0f);
+        scale = m_module.opSelect(vec4Type, isUbyte4, m_module.constvec4f32(255.0f, 255.0f, 255.0f, 255.0f), scale);
+        scale = m_module.opSelect(vec4Type, isShort4, m_module.constvec4f32(32767.0f, 32767.0f, 32767.0f, 32767.0f), scale);
+        scale = m_module.opSelect(vec4Type, isShort2, m_module.constvec4f32(32767.0f, 32767.0f, 1.0f, 1.0f), scale);
+
+        uint32_t scaled = m_module.opRound(vec4Type, m_module.opFMul(vec4Type, workingReg.id, scale));
+        workingReg.id = m_module.opSelect(vec4Type, anyScaled, scaled, workingReg.id);
+      }''')
+replace("src/d3d9/d3d9_device.h", "    bool                            m_ffZTest         = false;", "    bool                            m_ffZTest         = false;\n    bool                            m_emulateUbyte4   = false;\n    bool                            m_emulateShort2   = false;\n    bool                            m_emulateShort4   = false;")
+replace("src/d3d9/d3d9_device.cpp", "    m_availableMemory = DetermineInitialTextureMemory();\n  }", '''    m_availableMemory = DetermineInitialTextureMemory();
+
+    auto supportsVertexFmt = [&](VkFormat fmt) {
+      return (m_dxvkDevice->adapter()->formatProperties(fmt).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+    };
+    m_emulateUbyte4 = !supportsVertexFmt(VK_FORMAT_R8G8B8A8_USCALED);
+    m_emulateShort2 = !supportsVertexFmt(VK_FORMAT_R16G16_SSCALED);
+    m_emulateShort4 = !supportsVertexFmt(VK_FORMAT_R16G16B16A16_SSCALED);
+    if (m_emulateUbyte4 || m_emulateShort2 || m_emulateShort4) {
+      Logger::info(str::format("D3D9DeviceEx: Emulating unsupported SCALED vertex formats (UBYTE4=",
+        m_emulateUbyte4, ", SHORT2=", m_emulateShort2, ", SHORT4=", m_emulateShort4, ")"));
+    }
+  }''')
+replace("src/d3d9/d3d9_device.cpp", '''      EmitCs([&cIaState = m_iaState] (DxvkContext* ctx) {
+        cIaState.streamsUsed = 0;
+        ctx->setInputLayout(0, nullptr, 0, nullptr);
+      });''', '''      EmitCs([&cIaState = m_iaState] (DxvkContext* ctx) {
+        cIaState.streamsUsed = 0;
+        ctx->setInputLayout(0, nullptr, 0, nullptr);
+        ctx->setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, D3D9SpecConstantId::VertexScaledAttrs, 0u);
+      });''')
+replace("src/d3d9/d3d9_device.cpp", '''        cStreamsInstanced = m_instancedData,
+        cStreamFreq       = streamFreq
+      ] (DxvkContext* ctx) {''', '''        cStreamsInstanced = m_instancedData,
+        cStreamFreq       = streamFreq,
+        cEmulateUbyte4    = m_emulateUbyte4,
+        cEmulateShort2    = m_emulateShort2,
+        cEmulateShort4    = m_emulateShort4
+      ] (DxvkContext* ctx) {''')
+replace("src/d3d9/d3d9_device.cpp", '''        uint32_t attrMask = 0;
+        uint32_t bindMask = 0;''', '''        uint32_t attrMask   = 0;
+        uint32_t bindMask   = 0;
+        uint32_t scaledMask = 0;''')
+replace("src/d3d9/d3d9_device.cpp", '''              attrib.binding = uint32_t(element.Stream);
+              attrib.format  = DecodeDecltype(D3DDECLTYPE(element.Type));
+              attrib.offset  = element.Offset;
+
+              cIaState.streamsUsed |= 1u << attrib.binding;''', '''              attrib.binding = uint32_t(element.Stream);
+              attrib.format  = DecodeDecltype(D3DDECLTYPE(element.Type));
+              attrib.offset  = element.Offset;
+
+              if (i < 16) {
+                if (attrib.format == VK_FORMAT_R8G8B8A8_USCALED && cEmulateUbyte4) {
+                  attrib.format = VK_FORMAT_R8G8B8A8_UNORM;
+                  scaledMask |= (1u << (i * 2));
+                } else if (attrib.format == VK_FORMAT_R16G16B16A16_SSCALED && cEmulateShort4) {
+                  attrib.format = VK_FORMAT_R16G16B16A16_SNORM;
+                  scaledMask |= (2u << (i * 2));
+                } else if (attrib.format == VK_FORMAT_R16G16_SSCALED && cEmulateShort2) {
+                  attrib.format = VK_FORMAT_R16G16_SNORM;
+                  scaledMask |= (3u << (i * 2));
+                }
+              }
+
+              cIaState.streamsUsed |= 1u << attrib.binding;''')
+replace("src/d3d9/d3d9_device.cpp", '''        ctx->setInputLayout(
+          attrCount, attrList.data(),
+          bindCount, bindList.data());
+      });''', '''        ctx->setInputLayout(
+          attrCount, attrList.data(),
+          bindCount, bindList.data());
+        ctx->setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, D3D9SpecConstantId::VertexScaledAttrs, scaledMask);
+      });''')
+# On tiled mobile GPUs (notably Adreno 710 driver 512.615.84), splitting the final
+# backbuffer render pass by calling SetDepthStencilSurface(NULL) right before the
+# full-screen composite and then re-binding the depth buffer for the UI overlay
+# triggers GMEM LOAD_OP_LOAD tile corruption (256-px static/cyan blocks behind UI).
+# Keeping a compatible depth-stencil surface bound while depth/stencil writes are off
+# and depth test is disabled or ALWAYS is a D3D9 no-op that keeps composite + UI in a
+# single render pass (eliminating the glitch and saving a GMEM spill/reload per frame).
+# Disable with AC_VK_KEEP_DS=0 for diagnostics.
+replace("src/d3d9/d3d9_device.cpp", '#include "d3d9_device.h"\n', '#include "d3d9_device.h"\n#include <cstdlib>\n')
+replace("src/d3d9/d3d9_device.cpp", '''    if (m_state.depthStencil == ds)
+      return D3D_OK;''', '''    static const bool s_acKeepDs = [] {
+      const char* e = std::getenv("AC_VK_KEEP_DS");
+      return !(e && *e == '0');
+    }();
+    if (s_acKeepDs && ds == nullptr && m_state.depthStencil != nullptr
+     && m_state.renderTargets[0] != nullptr
+     && m_state.renderTargets[0]->GetCommonTexture()->Desc()->IsBackBuffer) {
+      auto rtDesc = m_state.renderTargets[0]->GetCommonTexture()->Desc();
+      auto dsDesc = m_state.depthStencil->GetCommonTexture()->Desc();
+      bool depthNoop = !m_state.renderStates[D3DRS_ZENABLE]
+                    || (m_state.renderStates[D3DRS_ZFUNC] == D3DCMP_ALWAYS
+                     && !m_state.renderStates[D3DRS_ZWRITEENABLE]);
+      if (depthNoop && !m_state.renderStates[D3DRS_STENCILENABLE]
+       && dsDesc->Width >= rtDesc->Width && dsDesc->Height >= rtDesc->Height
+       && dsDesc->MultiSample == rtDesc->MultiSample)
+        return D3D_OK;
+    }
+
+    if (m_state.depthStencil == ds)
+      return D3D_OK;''')
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

@@ -467,7 +467,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // ---- game files ------------------------------------------------------------
     File gameDir() {
         String name = getIntent().getStringExtra("game_dir");      // development: another game data folder
-        return new File(getExternalFilesDir(null), name != null && name.matches("[A-Za-z0-9_-]+") ? name : "AssassinsCreed");
+        String n = name != null && name.matches("[A-Za-z0-9_-]+") ? name : "AssassinsCreed";
+        try {
+            File[] bases = getExternalFilesDirs(null);
+            if (bases != null) for (File base : bases) {
+                if (base == null) continue;
+                File d = new File(base, n);
+                if (GameImporter.installed(d)) return d;
+            }
+        } catch (Exception ignored) { }
+        return new File(getExternalFilesDir(null), n);
     }
     /** Game profile/config/log directory; the "user" extra selects another one (e.g. to start from a clean profile). */
     File userDir() {

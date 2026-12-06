@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.3-lazy — 2026-12-06
+- **Fixed black 3D scene / missing world & character geometry on Qualcomm stock Vulkan drivers (`gfx/dxvk9/prepare.py`, addresses #5, #2)**:
+  - Backported DXVK **`USCALED`/`SSCALED` vertex-attribute emulation (`D3DDECLTYPE_UBYTE4`, `SHORT2`, `SHORT4`)** via `D3D9SpecConstantId::VertexScaledAttrs` from the Brotherhood/Revelations ports. On Qualcomm Adreno 6xx/7xx stock Vulkan 1.1 drivers that lack `VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT` for `*_USCALED`/`*_SSCALED`, static 3D world meshes (`SHORT4`/`SHORT2`) previously vanished into a black screen while 2D HUD text (`FLOAT`) rendered normally, and skinned character bone indices (`UBYTE4`) read garbage.
+  - Backported the **Adreno GMEM keep-depth-stencil fix** (`D3D9DeviceEx::SetDepthStencilSurface`, disable with `AC_VK_KEEP_DS=0`) to keep compatible depth-stencil attachments bound across backbuffer composite → UI transitions when depth/stencil is a D3D9 no-op, eliminating 256-px tile corruption on Adreno 710 (`512.615.84`).
+- **Vulkan driver auto-selection & logging hygiene (`android/native/vk_driver.cpp`, `gfx/d3d9/d3d9_bridge.cpp`)**:
+  - Narrowed Auto-Turnip to **Adreno 6xx only** (`series == '6'`), keeping Adreno 7xx/8xx on the Qualcomm system Vulkan driver (which works reliably with `SCALED` vertex emulation and avoids Turnip hangs/slowdowns on Adreno 710/730). Adreno 6xx still auto-selects Turnip and now also renders 3D cleanly if it falls back to System.
+  - Stopped per-texture `CPU DXT fallback` / `CreateCubeTexture` log spam (now logs once) so `Settings → Copy Log` preserves startup diagnostics (`Vulkan driver:` / RAM profile) and eliminates synchronous `fflush()` stalls during streaming.
+- **Lazy JIT `acjit-v5` & SD-card game-data support (`jit/src/lower_fp.rs`, `jit/src/cache.rs`, `MainActivity.java`)**:
+  - Fixed XMM register synchronization around `MMX_CVTPI2PS` / `CVTPS2PI` / `CVTTPS2PI` and bumped cache format to `acjit-v5`.
+  - `MainActivity.gameDir()` now scans `getExternalFilesDirs(null)` so game data can live on an SD card.
+- **First real-device verification of the clean-room Lazy JIT APK (`v0.5.3-lazy`)**:
+  - Verified live on **Samsung Galaxy Tab S8 Ultra (`SM-X900`, Snapdragon 8 Gen 1 · Adreno 730 · Android 16 · Qualcomm Vulkan 1.1.128 System driver)**: confirmed `D3D9DeviceEx: Emulating unsupported SCALED vertex formats (UBYTE4=1, SHORT2=1, SHORT4=1)`, `acjit-v5` warm cache (`21,668` functions / `26.7 MB`), Bink intros + AAudio at locked `30.0 fps`, Title Screen, Profile creation + Savegame persistence, and **full 3D Animus Paradise Flashback Tutorial** (`DataPC_Flashback_Paradise.forge`, Altaïr, crowd NPCs, shadows, foliage, HUD, 31 active DirectSound channels; `docs/images/flashback-lazy-tabs8.jpg`).
+
 ## 0.5.2-lazy — 2026-12-05
 - **Major Lazy JIT ARM64 CPU Performance Pass (`jit/src/`, `acjit-v4` cache)**:
   - Synced the full `acjit-v4` optimization pass from AC2 into AC1:

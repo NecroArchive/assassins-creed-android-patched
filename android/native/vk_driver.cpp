@@ -111,8 +111,10 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId) {
     return name;
 }
 
-// Matches Qualcomm Adreno 6xx and 7xx in both sysfs ("Adreno642L", "Adreno650", "Adreno710v1") and
-// Vulkan deviceName ("Adreno (TM) 642L", "Adreno (TM) 740"), excluding Adreno 8xx+.
+// Matches Qualcomm Adreno 6xx in both sysfs ("Adreno642L", "Adreno650") and Vulkan
+// deviceName ("Adreno (TM) 619", "Adreno (TM) 642L"). Older stock 6xx drivers often lack
+// BC1-3 compression or crash on DXVK; Adreno 7xx/8xx stock Vulkan 1.3 drivers work best
+// natively (with SCALED vertex emulation & keep-DS) and avoid Turnip hangs/slowdowns.
 static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId) {
     if (vendorId != 0 && vendorId != 0x5143) return false; // 0x5143 = Qualcomm
     std::string lower;
@@ -124,7 +126,7 @@ static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId) {
     while (pos < lower.size() && !std::isdigit(static_cast<unsigned char>(lower[pos]))) ++pos;
     if (pos >= lower.size()) return false;
     char series = lower[pos];
-    return series == '6' || series == '7';
+    return series == '6';
 }
 #endif
 
