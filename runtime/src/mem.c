@@ -24,28 +24,35 @@ static uint8_t  *pg_prot;     /* Windows PAGE_* low byte */
 static uint32_t *pg_base;     /* AllocationBase */
 static uint8_t  *pg_type;     /* 1 = private, 2 = image */
 static uintptr_t host_page;
+static int g_use_hugepages;
 static pthread_mutex_t vm_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int tm_mem_init(void) {
-    /* Align the 4 GB guest arena to 2 MB and enable MADV_HUGEPAGE so large guest
-     * heaps can use 2 MB Transparent Huge Pages (cuts dTLB misses dramatically). */
+    /* Align the 4 GB guest arena to 2 MB. Enable MADV_HUGEPAGE only when host RAM exceeds
+     * 6.5 GB: on 6 GB Android devices 2 MB THP granularity wastes physical RAM on sparse
+     * guest allocations and triggers Android's Low Memory Killer during level loads. */
     const size_t align2m = 2u << 20;
     size_t total = ((size_t)1 << 32) + 0x10000 + align2m;
     void *raw = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (raw == MAP_FAILED) { TM_ERR("guest address space reservation failed"); return -1; }
     uintptr_t aligned = ((uintptr_t)raw + align2m - 1) & ~(align2m - 1);
     void *p = (void *)aligned;
+    host_page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        uint64_t ram_mb = (pages > 0 && host_page > 0) ? (((uint64_t)pages * (uint64_t)host_page) >> 20) : 0;
+        g_use_hugepages = (ram_mb == 0 || ram_mb > 6656);
+    }
 #ifdef MADV_HUGEPAGE
-    madvise(p, ((size_t)1 << 32) + 0x10000, MADV_HUGEPAGE);
+    if (g_use_hugepages) madvise(p, ((size_t)1 << 32) + 0x10000, MADV_HUGEPAGE);
 #endif
     g_mem_base = (ptrdiff_t)aligned;
-    host_page = (uintptr_t)sysconf(_SC_PAGESIZE);
     pg_state = calloc(NPAGES, 1);
     pg_prot = calloc(NPAGES, 1);
     pg_type = calloc(NPAGES, 1);
     pg_base = calloc(NPAGES, 4);
     if (!pg_state || !pg_prot || !pg_base || !pg_type) return -1;
-    TM_INFO("guest space reserved at host %p (host page %lu)", p, (unsigned long)host_page);
+    TM_INFO("guest space reserved at host %p (host page %lu, thp %s)", p, (unsigned long)host_page, g_use_hugepages ? "on" : "off");
     return 0;
 }
 
@@ -61,7 +68,7 @@ int tm_mem_commit(uint32_t va, uint32_t size) {
         return -1;
     }
 #ifdef MADV_HUGEPAGE
-    if (e - s >= (2u << 20)) madvise((void *)s, e - s, MADV_HUGEPAGE);
+    if (g_use_hugepages && e - s >= (2u << 20)) madvise((void *)s, e - s, MADV_HUGEPAGE);
 #endif
     return 0;
 }
@@ -165,24 +172,45 @@ int tm_vm_free(uint32_t addr, uint32_t size, uint32_t type) {
     if (type & MEM_RELEASE) {
         if (size != 0 || pg_state[p0] == PS_FREE || pg_base[p0] != addr) goto out;
         uint32_t p = p0;
-        while (p < NPAGES && pg_state[p] != PS_FREE && pg_base[p] == addr) {
-            if (pg_state[p] == PS_COMMITTED) memset(G2H(p * GPAGE), 0, GPAGE);
-            pg_state[p] = PS_FREE; pg_base[p] = 0; pg_prot[p] = 0; pg_type[p] = 0;
-            p++;
-        }
+        while (p < NPAGES && pg_state[p] != PS_FREE && pg_base[p] == addr) p++;
         uint32_t len = (p - p0) * GPAGE;
-        /* Return whole host pages to the kernel. */
-        uintptr_t hs = ((uintptr_t)g_mem_base + addr + host_page - 1) & ~(host_page - 1);
-        uintptr_t he = ((uintptr_t)g_mem_base + addr + len) & ~(host_page - 1);
+        /* Return whole host pages to the kernel without faulting them first; only zero
+         * partial head/tail guest pages when host_page > GPAGE (16 KB Android devices). */
+        uintptr_t base_h = (uintptr_t)g_mem_base + addr;
+        uintptr_t hs = (base_h + host_page - 1) & ~(host_page - 1);
+        uintptr_t he = (base_h + len) & ~(host_page - 1);
+        for (uint32_t q = p0; q < p; q++) {
+            if (pg_state[q] == PS_COMMITTED) {
+                uintptr_t ph = (uintptr_t)g_mem_base + (uintptr_t)q * GPAGE;
+                if (!(he > hs && ph >= hs && ph + GPAGE <= he)) memset((void *)ph, 0, GPAGE);
+            }
+            pg_state[q] = PS_FREE; pg_base[q] = 0; pg_prot[q] = 0; pg_type[q] = 0;
+        }
         if (he > hs) madvise((void *)hs, he - hs, MADV_DONTNEED);
         if (addr < g_alloc_hint) g_alloc_hint = addr & ~(GRAN - 1);
         ok = 1;
     } else if (type & MEM_DECOMMIT) {
         uint32_t e = size ? (addr + size + GPAGE - 1) / GPAGE : NPAGES;
-        for (uint32_t p = p0; p < e && pg_state[p] != PS_FREE; p++) {
+        uint32_t p = p0;
+        while (p < e && pg_state[p] != PS_FREE) {
             if (!size && pg_base[p] != pg_base[p0]) break;
-            if (pg_state[p] == PS_COMMITTED) { memset(G2H(p * GPAGE), 0, GPAGE); pg_state[p] = PS_RESERVED; pg_type[p] = 3; }
+            p++;
         }
+        uint32_t len = (p - p0) * GPAGE;
+        uintptr_t base_h = (uintptr_t)g_mem_base + (uintptr_t)p0 * GPAGE;
+        uintptr_t hs = (base_h + host_page - 1) & ~(host_page - 1);
+        uintptr_t he = (base_h + len) & ~(host_page - 1);
+        for (uint32_t q = p0; q < p; q++) {
+            if (pg_state[q] == PS_COMMITTED) {
+                uintptr_t ph = (uintptr_t)g_mem_base + (uintptr_t)q * GPAGE;
+                if (!(he > hs && ph >= hs && ph + GPAGE <= he)) memset((void *)ph, 0, GPAGE);
+                pg_state[q] = PS_RESERVED;
+                pg_type[q] = 3;
+            }
+        }
+        /* Release physical backing pages of decommitted ranges back to the OS immediately
+         * (MADV_DONTNEED also guarantees zero-fill on next commit). */
+        if (he > hs) madvise((void *)hs, he - hs, MADV_DONTNEED);
         ok = 1;
     }
 out:

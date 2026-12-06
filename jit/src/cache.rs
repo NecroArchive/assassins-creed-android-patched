@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"ACJIT001";
-const CACHE_VERSION: u32 = 1;
+const CACHE_MAGIC: &[u8; 8] = b"ACJIT004";
+const CACHE_VERSION: u32 = 4;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH_BODY: u32 = 1;
@@ -61,6 +61,8 @@ impl DiskCache {
                 header_ok = true;
                 valid_len = 24;
                 let mut rec_hdr = [0u8; 20];
+                let mut pending_meta: Vec<(u32, u32)> = Vec::new();
+                let mut pending_code: Vec<Vec<u8>> = Vec::new();
                 while f.read_exact(&mut rec_hdr).is_ok() {
                     let rmagic = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap());
                     if rmagic != RECORD_MAGIC {
@@ -90,17 +92,26 @@ impl DiskCache {
                     if patch_relocs(&mut code_buf, &relocs).is_err() {
                         break;
                     }
-                    let Ok(ptr) = arena.emit(&code_buf) else {
-                        break;
-                    };
-                    let func: AcJitFn = unsafe { core::mem::transmute(ptr) };
-                    if (flags & FLAG_EH_BODY) != 0 {
-                        eh_body_table.insert(va, func);
-                    } else {
-                        main_table.insert(va, func);
-                    }
-                    loaded += 1;
+                    pending_meta.push((va, flags));
+                    pending_code.push(code_buf);
                     valid_len += 20 + (reloc_count as u64) * 8 + (code_len as u64);
+                }
+                if !pending_code.is_empty() {
+                    let slices: Vec<&[u8]> = pending_code.iter().map(|v| v.as_slice()).collect();
+                    if let Ok(ptrs) = arena.emit_batch(&slices) {
+                        for ((va, flags), ptr) in pending_meta.into_iter().zip(ptrs.into_iter()) {
+                            let func: AcJitFn = unsafe { core::mem::transmute(ptr) };
+                            if (flags & FLAG_EH_BODY) != 0 {
+                                eh_body_table.insert(va, func);
+                            } else {
+                                main_table.insert(va, func);
+                            }
+                            loaded += 1;
+                        }
+                    } else {
+                        header_ok = false;
+                        valid_len = 0;
+                    }
                 }
             }
         }

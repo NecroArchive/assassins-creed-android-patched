@@ -44,10 +44,23 @@ $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DAC_LAZY_JIT=ON \
   -DAC_JIT_LIB="$JIT_LIB"
-"$NINJA" -C "$BD" -j"$JOBS"
+"$NINJA" -C "$BD" -j"$JOBS" acrecomp
 mkdir -p "$ROOT/android/app/src/main/jniLibs/arm64-v8a"
-"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug \
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
   -o "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libacrecomp.so" "$BD/libacrecomp.so"
+if [ -d "$BD/adrenotools" ]; then
+  "$NINJA" -C "$BD" -j"$JOBS" main_hook file_redirect_hook gsl_alloc_hook hook_impl
+  for h in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
+    SRC=$(find "$BD/adrenotools" -name "$h" | head -n1)
+    [ -n "$SRC" ] && "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+      -o "$ROOT/android/app/src/main/jniLibs/arm64-v8a/$h" "$SRC"
+  done
+fi
+if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
+  cp "$ROOT/third_party/turnip/libvulkan_turnip.so" \
+    "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so"
+fi
+ls -lh "$ROOT/android/app/src/main/jniLibs/arm64-v8a/"
 
 step "5/5 packaging clean-room Lazy JIT APK"
 echo "sdk.dir=$SDK" > android/local.properties

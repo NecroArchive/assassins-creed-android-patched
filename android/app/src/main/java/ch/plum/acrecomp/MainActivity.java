@@ -608,12 +608,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String envs = getIntent().getStringExtra("env");
         envs = envs == null ? "" : ";" + envs + ";";
         if (!envs.contains(";TM_MAX_FPS=")) nativeSetEnv("TM_MAX_FPS", Launcher.get(prefs, "fps"));
-        // Always present with vsync (FIFO); 30 fps adds the frame limiter on top. Without vsync
-        // (MAILBOX) the Adreno 830 showed single frames with a checkerboard of stale tiles.
-        if (!envs.contains(";AC_VSYNC=")) nativeSetEnv("AC_VSYNC", "1");
+        // AC_VSYNC defaults per Vulkan driver in vk_driver.cpp: MAILBOX (0) on Mesa Turnip
+        // (avoids FIFO half-rate quantization), FIFO (1) on stock Qualcomm Adreno 830 / System driver.
         requestRefreshRate(surfaceHolderSurface());
         if (thermalCapFps > 0) nativeSetMaxFps(thermalCapFps);
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
+        if (!envs.contains(";AC_VK_DRIVER=")) nativeSetEnv("AC_VK_DRIVER", Launcher.get(prefs, "driver"));
         if (!envs.contains(";AC_ENHANCE=")) nativeSetEnv("AC_ENHANCE", Launcher.get(prefs, "enhance"));
         if (!envs.contains(";AC_HALF_RES=")) nativeSetEnv("AC_HALF_RES", Launcher.get(prefs, "halfres"));
         if (!envs.contains(";AC_MSAA=")) nativeSetEnv("AC_MSAA", Launcher.get(prefs, "msaa"));

@@ -29,6 +29,8 @@ from your copy of the game.
 |---|---|---|
 | [pcrecomp](https://github.com/sp00nznet/pcrecomp) (lifter + `runtime/recomp32` headers) | `35548b8` + `tools/patches/pcrecomp/*.patch` | MIT |
 | [dxvk-native](https://github.com/Joshua-Ashton/dxvk-native) (Direct3D 9 → Vulkan) | `native-1.9.2b` (`c8dc91fa`) | zlib/libpng (`gfx/dxvk9/DXVK-LICENSE`) |
+| [libadrenotools](https://github.com/bylaws/libadrenotools) (custom Vulkan driver loader) | HEAD | BSD-2-Clause |
+| [Mesa Turnip](https://github.com/K11MCH1/AdrenoToolsDrivers) (Freedreno Vulkan driver for Adreno 6xx/7xx) | `v26.0.0-R8 GMEM` | MIT |
 
 ## Build-time tooling (Docker image, `build/Dockerfile`)
 

@@ -29,6 +29,8 @@
     <string name="btn_pick_zip">"CHOOSE ZIP FILE"</string>
     <string name="setting_line">"%1$s:  %2$s"</string>
     <string name="set_lang">"Language"</string>
+    <string name="set_driver">"Vulkan driver"</string>
+    <string name="set_driver_vals">"Auto (Turnip)|Turnip|System"</string>
     <string name="set_fps">"Frame rate"</string>
     <string name="set_fps_vals">"30 fps (recommended, like the original)|60 fps (fluctuates in crowds)"</string>
     <string name="set_touch">"Touch controls"</string>

@@ -186,8 +186,16 @@ impl JitEngine {
 
 static ENGINE: OnceLock<JitEngine> = OnceLock::new();
 
+#[inline(always)]
 fn engine() -> &'static JitEngine {
+    if let Some(e) = ENGINE.get() {
+        return e;
+    }
     ENGINE.get_or_init(JitEngine::new)
+}
+
+pub(crate) fn main_table_slots_addr() -> u64 {
+    engine().main_table.slots_ptr() as u64
 }
 
 /// Initialize the Lazy JIT engine with the main PE32 image (`AssassinsCreed_Dx9.exe`)

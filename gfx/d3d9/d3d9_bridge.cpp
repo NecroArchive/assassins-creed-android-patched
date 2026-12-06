@@ -40,7 +40,12 @@ constexpr uint32_t methodBase=0x7e000000;
 enum class Kind:uint32_t {D3D9=1,Device=2,Texture=3,Cube=4,Surface=5,VertexBuffer=6,IndexBuffer=7,
     VertexShader=8,PixelShader=9,Declaration=10,StateBlock=11,Query=12,SwapChain=13,VolumeTexture=14,Volume=15};
 struct Object {IUnknown* native;Kind kind;uint32_t references=1;CompressedView compressed;uint32_t parent=0;uint32_t children=0;uint32_t lastQuery=1000;};
-inline bool syncQueryEnabled(){static int on=-1;if(on<0){const char* e=std::getenv("AC_SYNC_QUERY");on=(e&&*e=='1');}return on!=0;}
+// AC pools IDirect3DQuery9 occlusion handles across rooms/meshes/crowds. Returning a stale
+// cached count on S_FALSE misattributes a previous 0-pixel occlusion result when turning the
+// camera, causing buildings/floors/walls/NPCs to flicker or disappear (especially on Mali /
+// Immortalis / MediaTek Dimensity GPUs). Pass GetData straight through to DXVK by default;
+// AC_SYNC_QUERY=0 restores the legacy async stale-cache mode.
+inline bool syncQueryEnabled(){static int on=-1;if(on<0){const char* e=std::getenv("AC_SYNC_QUERY");on=!(e&&*e=='0');}return on!=0;}
 std::unordered_map<uint32_t,Object> objects;
 // Each guest COM object is a 16-byte allocation: [0]=vtable, [4]=magic, [8]=Object*.
 // Direct pointer lookup avoids hashing/collisions on every SetTexture/SetShader/Draw.

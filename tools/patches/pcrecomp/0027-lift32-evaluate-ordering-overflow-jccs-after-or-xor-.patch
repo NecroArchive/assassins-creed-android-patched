@@ -1,0 +1,52 @@
+From c60e859f3810d42206964757cdbeb510e86a5dd2 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 2 Dec 2026 00:17:47 +0100
+Subject: [PATCH] lift32: evaluate ordering/overflow jccs after or/xor via
+ TEST_* (fixes _alldiv/_allrem)
+
+---
+ tools/lift/lift32.py | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index f15f178..545d17a 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -657,6 +657,7 @@ class Lifter:
+                 'jb':  "0",               'jae': "1",                 # CF=0: jb never, jae always
+                 'jg':  f"TEST_G({ops})",  'jle': f"TEST_LE({ops})",
+                 'jge': f"TEST_NS({ops})", 'jl':  f"TEST_S({ops})",
++                'jo':  "0",               'jno': "1",                 # OF=0: jo never, jno always
+             }
+             if jform in test_only:
+                 return test_only[jform]
+@@ -668,11 +669,21 @@ class Lifter:
+             # as a subtraction, so the pairing is exact.
+             return f"/* sub result */ {cmp_macro}({ops})"
+         elif setter in ('or', 'xor'):
+-            # Logical ops clear CF and set ZF/SF from the result. `and` is
+-            # handled above, where the TEST_* macros compute exactly its result.
+-            # ponytail: or/xor keep the old pairing -- TEST_* computes `a & b`,
+-            # which is NOT their result, so an ordering jcc after one of them is
+-            # still approximate. Give them their own macros if one ever shows up.
++            # Logical ops clear CF and OF and set ZF/SF from the result. `or`
++            # and `xor` capture (res, res) in _flag_a/_flag_b, so
++            # (_flag_a & _flag_b) == res (shifted left to bit 31 for 8/16-bit
++            # ops) and the TEST_* macros evaluate ZF/SF against the exact
++            # result -- NOT cmp(res, res), which made jge/jle always true and
++            # jg/ja always false (breaking MSVC's _alldiv/_allrem/_alldvrm).
++            test_only = {
++                'jbe': f"TEST_Z({ops})",  'ja':  f"TEST_NZ({ops})",
++                'jb':  "0",               'jae': "1",
++                'jg':  f"TEST_G({ops})",  'jle': f"TEST_LE({ops})",
++                'jge': f"TEST_NS({ops})", 'jl':  f"TEST_S({ops})",
++                'jo':  "0",               'jno': "1",
++            }
++            if jform in test_only:
++                return f"/* {setter} result */ {test_only[jform]}"
+             if test_macro:
+                 return f"/* {setter} result */ {test_macro}({ops})"
+             return f"/* {setter} result */ {cmp_macro}({ops})"
+-- 
+2.54.1
+

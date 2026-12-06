@@ -21,6 +21,8 @@
     <string name="btn_pick_zip">"CHOISIR UN FICHIER ZIP"</string>
     <string name="setting_line">"%1$s :  %2$s"</string>
     <string name="set_lang">"Langue"</string>
+    <string name="set_driver">"Pilote Vulkan"</string>
+    <string name="set_driver_vals">"Auto (Turnip)|Turnip|Système"</string>
     <string name="set_fps">"Images par seconde"</string>
     <string name="set_fps_vals">"30 fps (recommandé, comme l\'original)|60 fps (varie dans les foules)"</string>
     <string name="set_touch">"Commandes tactiles"</string>

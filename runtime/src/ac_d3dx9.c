@@ -159,7 +159,7 @@ static void shim_D3DXGetShaderConstantTable(void) {
 /* D3DXCheckTextureRequirements(device, UINT *w, UINT *h, UINT *levels, usage, D3DFORMAT *fmt, pool):
  * every size and the common formats are supported by the Vulkan backend; clamp the mip count. */
 static void shim_D3DXCheckTextureRequirements(void) {
-    uint32_t pw = ARG(1), ph = ARG(2), pl = ARG(3);
+    uint32_t pw = ARG(1), ph = ARG(2), pl = ARG(3), pf = ARG(5);
     uint32_t w = pw ? rd32(pw) : 256, h = ph ? rd32(ph) : 256;
     if (!w) w = 256;
     if (!h) h = 256;
@@ -169,6 +169,10 @@ static void shim_D3DXCheckTextureRequirements(void) {
         uint32_t m = 1, s = w > h ? w : h; while (s > 1) { s >>= 1; m++; }
         uint32_t want = rd32(pl);
         wr32(pl, (!want || want > m) ? m : want);
+    }
+    if (pf) {
+        uint32_t fmt = rd32(pf);
+        if (fmt == 0 || fmt == 0x7FFFFFFFu) wr32(pf, 21 /* D3DFMT_A8R8G8B8 */);
     }
     RET(D3D_OK, 7);
 }

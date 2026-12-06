@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.5.2-lazy — 2026-12-05
+- **Major Lazy JIT ARM64 CPU Performance Pass (`jit/src/`, `acjit-v4` cache)**:
+  - Synced the full `acjit-v4` optimization pass from AC2 into AC1:
+    - **Dead-at-RET EFLAGS elimination (`jit/src/lower.rs`)**: empirically verified across `AssassinsCreed_Dx9.exe` + `binkw32.dll` (0 post-`CALL` arithmetic flag reads); marks arithmetic EFLAGS dead at `RET` (keeping external tail jumps conservatively flag-preserving), eliminating EFLAGS pack/unpack overhead in ~99% of prologues/epilogues and dead `PF`/`popcnt`/`AF`/`OF`/`CF`/`SF`/`ZF` calculations.
+    - **Direct `LastCmp` flag fusion**: fuses `CMP`/`SUB`/`TEST`/`AND`/`OR`/`XOR`/`UCOMI*`/`FCOMI*` directly into native ARM64 `cmp/fcmp + b.cc/csel/cset` sequences.
+    - **Register-resident NEON XMM & native SSE/SSE2 lowering (`jit/src/lower_fp.rs`)**: keeps 128-bit XMM registers in ARM64 NEON registers across basic blocks and lowers `MIN/MAXPS/PD`, `RCPPS`/`RSQRTPS`, `CMPPS`/`CMPSS`, `PUNPCK*`, `PSHUFLW`/`PSHUFHW`, `PMOVMSKB`/`MOVMSKPS/PD`, `PMULLW`, `PMIN/PMAX`, saturated add/sub, `PSLLDQ`/`PSRLDQ`, `PEXTRW`/`PINSRW`, and immediate SIMD shifts natively to NEON.
+    - **Inline x87 sliding-window IR (`jit/src/lower_fp.rs`, `jit/src/x87.rs`)**: lowers hot x87 FPU ops directly in Cranelift IR with a cold `ac_jit_fp_recenter` boundary helper, plus hoisted `MainTableSlots` base and write-only GPR/XMM call flushes.
+  - Verified with **151,315 / 151,315** functions in the full `AssassinsCreed_Dx9.exe` catalog compiling cleanly to AArch64 (`0` errors).
+  - Enabled `has_sse3`/`has_ssse3`/`has_sse42` on the x86-64 debug host ISA.
+
+## 0.5.1-lazy — 2026-12-05
+- **Synchronous D3D9 occlusion queries enabled by default (`gfx/d3d9/d3d9_bridge.cpp`, fixes #3, #4)**:
+  - `AC_SYNC_QUERY` now defaults to **on** (`AC_SYNC_QUERY=0` restores the legacy async stale-cache
+    mode). Previously, returning a cached `0` pixel count when a pooled `IDirect3DQuery9` was still
+    pending caused buildings, floors, walls, and crowds to flicker or vanish after camera turns
+    (especially on MediaTek Dimensity / ARM Mali / Immortalis GPUs).
+- **Bundled Mesa Turnip v26.0.0-R8 GMEM + `libadrenotools` for Qualcomm Adreno 6xx/7xx
+  (`android/native/vk_driver.cpp`, fixes #2, #4)**:
+  - Auto-selects bundled open-source MIT **Mesa Turnip** (`libvulkan_turnip.so`, Vulkan 1.4.335) on
+    Qualcomm Adreno 6xx/7xx (e.g. Snapdragon 778G / Adreno 642L) using both kgsl sysfs and a
+    SELinux-safe `vkGetPhysicalDeviceProperties` probe (`vendorID == 0x5143`), fixing stock Qualcomm
+    Vulkan 1.1 driver crashes/artifacts and enabling hardware BC1–3 texture compression (4×–8× lower
+    texture RAM), while leaving Adreno 8xx and MediaTek/Mali GPUs on the System Vulkan driver.
+  - Added localized **Vulkan driver** (`Auto (Turnip) | Turnip | System`) selector in Launcher
+    Settings (EN/DE/FR/IT/ES) and logs the active GPU/driver + RAM profile into `acrecomp.log`.
+- **6 GB RAM OOM crash fixes during level loading (`runtime/src/mem.c`, `runtime/src/k32_core.c`,
+  `android/native/jni_main.c`, `runtime/src/ac_d3dx9.c`, fixes #2)**:
+  - `VirtualFree(..., MEM_DECOMMIT)` now returns decommitted host pages to Android immediately via
+    `madvise(MADV_DONTNEED)` instead of faulting/dirtying them with `memset(0)`, and `MEM_RELEASE`
+    avoids faulting whole host pages before discarding them.
+  - Adaptive Android UMA DXVK tuning in `jni_main.c`: disables `MADV_HUGEPAGE` on ≤ 6.5 GB devices
+    and sets `d3d9.maxAvailableMemory = 512`, `d3d9.evictManagedOnUnlock = True`, and
+    `dxvk.numCompilerThreads = 2` on ≤ 6.5 GB phones (1024/2048 MB without eviction overhead on
+    8+ GB devices), plus conservative `GlobalMemoryStatusEx` reporting and `D3DXCheckTextureRequirements`
+    "any format" (`0`/`0x7FFFFFFF` → `A8R8G8B8`) handling.
+- **Lazy JIT performance & stability pass (`jit/src/`, addresses #3, #4)**:
+  - Added inline probe-0 fast-path dispatch for direct and indirect `CALL` instructions via
+    `HelperId::MainTableSlots` (eliminating `ac_jit_call` / `OnceLock` / `run_loop` overhead on
+    ~98% of guest calls), native Cranelift/NEON lowering for `SHUFPS`, `SHUFPD`, `PSHUFD`,
+    `UNPCKLPS`/`PUNPCKLDQ`, `UNPCKHPS`/`PUNPCKHDQ`, `CVTPS2PD`, `CVTPD2PS`, and `CVTDQ2PS`,
+    `HADDPS`/`HADDPD`/`HSUBPS`/`HSUBPD` support, non-fatal `INT3`, and batched W^X slab loading
+    (`acjit-v2` cache).
+  - Cherry-picked `pcrecomp` patches `0027` and `0028` for Expert-AOT builds.
+
+## 0.5.0-lazy — 2026-12-02
+- Clean-room on-device x86-32 → ARM64 Cranelift Lazy JIT edition (`jit/`, `./build.sh --lazy`,
+  `.github/workflows/build-lazy-apk.yml`): zero game files required at build time, strict W^X
+  arena, persistent ASLR-safe disk cache (`acjit-v1`), `binkw32.dll` on-device JIT, live Launcher
+  JIT progress & cache management.
+
 ## 0.4.7 — 2026-11-27
 - Second arm64 performance pass (Masyaf village square crowd on AYN Odin 3 at 3.07 GHz Standard
   mode: **42.6–44.8 → 48.8–51.1 fps**, `22.2–23.4 → 19.4–20.3 ms/frame`, **+57% FPS / −11.4 ms**

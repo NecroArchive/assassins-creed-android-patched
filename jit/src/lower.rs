@@ -6,7 +6,7 @@ use crate::cpu::*;
 use crate::decoder::DecodedFunction;
 use crate::helpers::{helper_address, HelperId, HELPER_COUNT};
 use cranelift_codegen::binemit::Reloc;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
     AbiParam, Block, ExternalName, GlobalValue, GlobalValueData, InstBuilder, MachMemFlags,
@@ -58,7 +58,10 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
             .expect("unsupported host arch");
         #[cfg(target_arch = "x86_64")]
         {
+            let _ = isa_builder.enable("has_sse3");
+            let _ = isa_builder.enable("has_ssse3");
             let _ = isa_builder.enable("has_sse41");
+            let _ = isa_builder.enable("has_sse42");
             let _ = isa_builder.enable("has_popcnt");
         }
         let flags = settings::Flags::new(fb);
@@ -99,16 +102,26 @@ pub(crate) fn gpr_info(reg: Register) -> Option<(usize, u32, bool)> {
 struct FunctionUsage {
     used_gprs: u8,
     written_gprs: u8,
+    used_xmms: u8,
+    written_xmms: u8,
     uses_flags: bool,
     writes_flags: bool,
+    uses_df: bool,
+    has_calls: bool,
+    entry_reads_flags: bool,
+    entry_kills_arith: bool,
 }
 
 fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
     let mut factory = InstructionInfoFactory::new();
     let mut used_gprs = 0u8;
     let mut written_gprs = 0u8;
+    let mut used_xmms = 0u8;
+    let mut written_xmms = 0u8;
     let mut uses_flags = false;
     let mut writes_flags = false;
+    let mut uses_df = false;
+    let mut has_calls = false;
 
     for ins in decoded.instructions.values() {
         let info = factory.info(ins);
@@ -121,6 +134,15 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
                     OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
                 ) {
                     written_gprs |= bit;
+                }
+            } else if let Some(idx) = crate::lower_fp::xmm_index(ur.register()) {
+                let bit = 1u8 << idx;
+                used_xmms |= bit;
+                if matches!(
+                    ur.access(),
+                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                ) {
+                    written_xmms |= bit;
                 }
             }
         }
@@ -137,13 +159,35 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
                     if op == 0 || matches!(ins.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd) {
                         written_gprs |= 1u8 << idx;
                     }
+                } else if let Some(idx) = crate::lower_fp::xmm_index(ins.op_register(op)) {
+                    used_xmms |= 1u8 << idx;
+                    if op == 0
+                        && !matches!(
+                            ins.mnemonic(),
+                            Mnemonic::Comiss | Mnemonic::Ucomiss | Mnemonic::Comisd | Mnemonic::Ucomisd
+                        )
+                    {
+                        written_xmms |= 1u8 << idx;
+                    }
                 }
             }
         }
         let m = ins.mnemonic();
         match m {
+            Mnemonic::Fxsave | Mnemonic::Fxrstor => {
+                used_xmms = 0xFF;
+                written_xmms = 0xFF;
+            }
+            Mnemonic::Std | Mnemonic::Cld => {
+                uses_df = true;
+            }
+            Mnemonic::Call => {
+                has_calls = true;
+                used_gprs |= 1 << 4;
+                written_gprs |= 1 << 4;
+            }
             Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushfd | Mnemonic::Popfd | Mnemonic::Pushf
-            | Mnemonic::Popf | Mnemonic::Ret | Mnemonic::Retf | Mnemonic::Call => {
+            | Mnemonic::Popf | Mnemonic::Ret | Mnemonic::Retf => {
                 used_gprs |= 1 << 4;
                 written_gprs |= 1 << 4;
             }
@@ -196,6 +240,7 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
                     written_gprs |= (1 << 0) | (1 << 1) | (1 << 6) | (1 << 7);
                     uses_flags = true;
                     writes_flags = true;
+                    uses_df = true;
                 }
             }
             Mnemonic::Jecxz | Mnemonic::Jcxz => used_gprs |= 1 << 1,
@@ -235,8 +280,8 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
         {
             writes_flags = true;
         }
-        // Any call or external tail could expect flags/regs in cpu struct.
-        if matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall | FlowControl::IndirectBranch) {
+        // External indirect branches may jump into a block that expects flags.
+        if matches!(ins.flow_control(), FlowControl::IndirectBranch) {
             uses_flags = true;
             writes_flags = true;
         }
@@ -245,13 +290,20 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
     FunctionUsage {
         used_gprs,
         written_gprs,
+        used_xmms,
+        written_xmms,
         uses_flags,
         writes_flags,
+        uses_df,
+        has_calls,
+        entry_reads_flags: true,
+        entry_kills_arith: false,
     }
 }
 
 /// Backward dataflow liveness analysis for arithmetic flags (`CF|PF|AF|ZF|SF|OF`).
-fn compute_live_flags(decoded: &DecodedFunction) -> HashMap<u32, u32> {
+/// Returns `(live_after_per_pc, entry_live_in, entry_block_kills_all_arith)`.
+fn compute_live_flags(decoded: &DecodedFunction) -> (HashMap<u32, u32>, u32, bool) {
     // Build per-block instruction lists and successors.
     let mut starts: Vec<u32> = decoded
         .block_starts
@@ -326,6 +378,11 @@ fn compute_live_flags(decoded: &DecodedFunction) -> HashMap<u32, u32> {
                     }
                     break;
                 }
+                FlowControl::Return => {
+                    // Win32 / MSVC x86-32 ABI: arithmetic EFLAGS are caller-saved (dead at RET).
+                    // External tail jumps / fallthroughs still conservatively set `exits_fn = true`.
+                    break;
+                }
                 _ => {
                     exits_fn = true;
                     break;
@@ -380,9 +437,7 @@ fn compute_live_flags(decoded: &DecodedFunction) -> HashMap<u32, u32> {
             let mut cur = out;
             for &pc in info.pcs.iter().rev() {
                 let ins = &decoded.instructions[&pc];
-                if matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
-                    cur = ALL_ARITH_FLAGS;
-                } else {
+                if !matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
                     cur = (cur & !ins_kill(ins)) | ins_read(ins);
                 }
             }
@@ -401,14 +456,35 @@ fn compute_live_flags(decoded: &DecodedFunction) -> HashMap<u32, u32> {
         for &pc in info.pcs.iter().rev() {
             per_pc.insert(pc, cur);
             let ins = &decoded.instructions[&pc];
-            if matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
-                cur = ALL_ARITH_FLAGS;
-            } else {
+            if !matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
                 cur = (cur & !ins_kill(ins)) | ins_read(ins);
             }
         }
     }
-    per_pc
+    let entry_live_in = live_in.get(&decoded.entry).copied().unwrap_or(ALL_ARITH_FLAGS);
+    let mut entry_killed = 0u32;
+    if let Some(info) = blks.get(&decoded.entry) {
+        for &pc in &info.pcs {
+            let ins = &decoded.instructions[&pc];
+            if matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+                break;
+            }
+            entry_killed |= ins_kill(ins);
+        }
+    }
+    let entry_kills_arith = (entry_killed & ALL_ARITH_FLAGS) == ALL_ARITH_FLAGS;
+    let has_tail_exit = blks.values().any(|b| b.exits_fn);
+    (per_pc, entry_live_in, entry_kills_arith || !has_tail_exit)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LastCmp {
+    /// Result of `CMP a, b` or `SUB a, b` (operands already masked to `size` bytes: 1, 2, or 4).
+    Sub { a: Value, b: Value, size: u32 },
+    /// Result of `TEST`/`AND`/`OR`/`XOR` (`res` masked to `size` bytes; CF=0, OF=0).
+    Logic { res: Value, size: u32 },
+    /// Result of `UCOMISS`/`COMISS`/`UCOMISD`/`COMISD`/`FCOMI*` (`a`, `b` are F32 or F64).
+    Fcmp { a: Value, b: Value },
 }
 
 pub(crate) struct Lowerer<'a, 'b> {
@@ -416,6 +492,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cpu: Value,
     pub(crate) mem_base: Value,
     pub(crate) regs: [Variable; 8],
+    pub(crate) xmms: [Variable; 8],
+    pub(crate) tbl_base: Option<Value>,
+    pub(crate) last_cmp: Option<LastCmp>,
     pub(crate) cf: Variable,
     pub(crate) zf: Variable,
     pub(crate) sf: Variable,
@@ -428,6 +507,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     usage: FunctionUsage,
     helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
+    pub(crate) sig_jit_fn: cranelift_codegen::ir::SigRef,
     pub(crate) sig_div32: cranelift_codegen::ir::SigRef,
     pub(crate) sig_mul_ext: cranelift_codegen::ir::SigRef,
     pub(crate) sig_rep: cranelift_codegen::ir::SigRef,
@@ -469,7 +549,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.def_var(self.regs[i], zero);
             }
         }
-        if self.usage.uses_flags {
+        if self.usage.used_xmms != 0 {
+            let z8 = self.b.ins().iconst(types::I8, 0);
+            let zvec = self.b.ins().splat(types::I8X16, z8);
+            for i in 0..8 {
+                if (self.usage.used_xmms & (1 << i)) != 0 {
+                    let v = self.b.ins().load(types::I8X16, mf_xmm(), self.cpu, OFF_XMM + (i as i32) * 16);
+                    self.b.def_var(self.xmms[i], v);
+                } else {
+                    self.b.def_var(self.xmms[i], zvec);
+                }
+            }
+        }
+        if self.usage.has_calls {
+            let tbl_gv = self.helper_gv(HelperId::MainTableSlots);
+            self.tbl_base = Some(self.b.ins().symbol_value(types::I64, tbl_gv));
+        }
+        let need_entry_flags = self.usage.entry_reads_flags
+            || self.usage.uses_df
+            || (self.usage.writes_flags && !self.usage.entry_kills_arith);
+        if need_entry_flags {
             self.reload_eflags_from_cpu();
         } else {
             self.b.def_var(self.cf, zero);
@@ -482,29 +581,52 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
-    fn flush_state_to_cpu(&mut self, all: bool) {
-        let mask = if all { self.usage.written_gprs } else { self.usage.written_gprs };
+    pub(crate) fn flush_xmms_to_cpu(&mut self) {
+        if self.usage.written_xmms == 0 {
+            return;
+        }
         for i in 0..8 {
-            if (mask & (1 << i)) != 0 {
+            if (self.usage.written_xmms & (1 << i)) != 0 {
+                let v = self.b.use_var(self.xmms[i]);
+                self.b.ins().store(mf_xmm(), v, self.cpu, OFF_XMM + (i as i32) * 16);
+            }
+        }
+    }
+
+    pub(crate) fn reload_xmms_from_cpu(&mut self) {
+        if self.usage.used_xmms == 0 {
+            return;
+        }
+        for i in 0..8 {
+            if (self.usage.used_xmms & (1 << i)) != 0 {
+                let v = self.b.ins().load(types::I8X16, mf_xmm(), self.cpu, OFF_XMM + (i as i32) * 16);
+                self.b.def_var(self.xmms[i], v);
+            }
+        }
+    }
+
+    fn flush_state_to_cpu(&mut self, flush_arith_flags: bool) {
+        for i in 0..8 {
+            if (self.usage.written_gprs & (1 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
                 self.b.ins().store(mf_trusted(), v, self.cpu, GPR_OFFSETS[i]);
             }
         }
-        if self.usage.writes_flags || all {
-            if self.usage.writes_flags {
-                self.flush_eflags_to_cpu();
-            }
+        self.flush_xmms_to_cpu();
+        if (flush_arith_flags && self.usage.writes_flags) || self.usage.uses_df {
+            self.flush_eflags_to_cpu();
         }
     }
 
     fn flush_all_touched_to_cpu(&mut self) {
         for i in 0..8 {
-            if (self.usage.used_gprs & (1 << i)) != 0 {
+            if (self.usage.written_gprs & (1 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
                 self.b.ins().store(mf_trusted(), v, self.cpu, GPR_OFFSETS[i]);
             }
         }
-        if self.usage.uses_flags || self.usage.writes_flags {
+        self.flush_xmms_to_cpu();
+        if (self.cur_live_flags != 0 || self.usage.uses_df) && (self.usage.uses_flags || self.usage.writes_flags) {
             self.flush_eflags_to_cpu();
         }
     }
@@ -516,7 +638,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.def_var(self.regs[i], v);
             }
         }
-        if self.usage.uses_flags || self.usage.writes_flags {
+        self.reload_xmms_from_cpu();
+        if (self.cur_live_flags != 0 || self.usage.uses_df) && (self.usage.uses_flags || self.usage.writes_flags) {
             self.reload_eflags_from_cpu();
         }
     }
@@ -952,6 +1075,99 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Evaluate an x86 condition code (0..15) as a Cranelift boolean (`I8`), fusing directly with
+    /// the preceding `CMP`/`SUB`/`TEST`/`AND`/`OR`/`XOR`/`UCOMI*`/`FCOMI*` in the same basic block
+    /// so ARM64 emits `cmp + b.cc`/`fcmp + b.cc`/`csel` instead of materializing individual flag bits.
+    pub(crate) fn eval_cc_bool(&mut self, cc: u8) -> Value {
+        if let Some(cmp) = self.last_cmp {
+            match cmp {
+                LastCmp::Sub { a, b, size } => {
+                    let direct = match cc {
+                        2 => Some(self.b.ins().icmp(IntCC::UnsignedLessThan, a, b)),
+                        3 => Some(self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b)),
+                        4 => Some(self.b.ins().icmp(IntCC::Equal, a, b)),
+                        5 => Some(self.b.ins().icmp(IntCC::NotEqual, a, b)),
+                        6 => Some(self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, b)),
+                        7 => Some(self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, b)),
+                        12 => {
+                            let sa = self.sign_extend_to_32(a, size);
+                            let sb = self.sign_extend_to_32(b, size);
+                            Some(self.b.ins().icmp(IntCC::SignedLessThan, sa, sb))
+                        }
+                        13 => {
+                            let sa = self.sign_extend_to_32(a, size);
+                            let sb = self.sign_extend_to_32(b, size);
+                            Some(self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, sa, sb))
+                        }
+                        14 => {
+                            let sa = self.sign_extend_to_32(a, size);
+                            let sb = self.sign_extend_to_32(b, size);
+                            Some(self.b.ins().icmp(IntCC::SignedLessThanOrEqual, sa, sb))
+                        }
+                        15 => {
+                            let sa = self.sign_extend_to_32(a, size);
+                            let sb = self.sign_extend_to_32(b, size);
+                            Some(self.b.ins().icmp(IntCC::SignedGreaterThan, sa, sb))
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = direct {
+                        return v;
+                    }
+                }
+                LastCmp::Logic { res, size } => {
+                    let direct = match cc {
+                        4 | 6 => Some(self.b.ins().icmp_imm(IntCC::Equal, res, 0)),
+                        5 | 7 => Some(self.b.ins().icmp_imm(IntCC::NotEqual, res, 0)),
+                        8 | 12 => {
+                            let s = self.sign_extend_to_32(res, size);
+                            Some(self.b.ins().icmp_imm(IntCC::SignedLessThan, s, 0))
+                        }
+                        9 | 13 => {
+                            let s = self.sign_extend_to_32(res, size);
+                            Some(self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, s, 0))
+                        }
+                        14 => {
+                            let s = self.sign_extend_to_32(res, size);
+                            Some(self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, s, 0))
+                        }
+                        15 => {
+                            let s = self.sign_extend_to_32(res, size);
+                            Some(self.b.ins().icmp_imm(IntCC::SignedGreaterThan, s, 0))
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = direct {
+                        return v;
+                    }
+                }
+                LastCmp::Fcmp { a, b } => {
+                    // x86 UCOMI/COMI/FCOMI truth table:
+                    //   Unordered -> ZF=1, PF=1, CF=1
+                    //   a < b     -> ZF=0, PF=0, CF=1
+                    //   a == b    -> ZF=1, PF=0, CF=0
+                    //   a > b     -> ZF=0, PF=0, CF=0
+                    let direct = match cc {
+                        2 => Some(self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, a, b)),
+                        3 => Some(self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, b)),
+                        4 => Some(self.b.ins().fcmp(FloatCC::UnorderedOrEqual, a, b)),
+                        5 => Some(self.b.ins().fcmp(FloatCC::OrderedNotEqual, a, b)),
+                        6 => Some(self.b.ins().fcmp(FloatCC::UnorderedOrLessThanOrEqual, a, b)),
+                        7 => Some(self.b.ins().fcmp(FloatCC::GreaterThan, a, b)),
+                        10 => Some(self.b.ins().fcmp(FloatCC::Unordered, a, b)),
+                        11 => Some(self.b.ins().fcmp(FloatCC::Ordered, a, b)),
+                        _ => None,
+                    };
+                    if let Some(v) = direct {
+                        return v;
+                    }
+                }
+            }
+        }
+        let v = self.eval_cc(cc);
+        self.b.ins().icmp_imm(IntCC::NotEqual, v, 0)
+    }
+
     /// Evaluate an x86 condition code (0..15) returning `I32` (0 or 1).
     fn eval_cc(&mut self, cc: u8) -> Value {
         match cc {
@@ -1043,7 +1259,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn emit_tail(&mut self, target_va: Value) {
-        self.flush_state_to_cpu(false);
+        self.flush_state_to_cpu(true);
         self.b.ins().return_(&[target_va]);
     }
 
@@ -1052,7 +1268,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let cnt = self.b.ins().load(types::I32, mf_trusted(), self.cpu, 72); // c_backedges
         let ncnt = self.b.ins().iadd_imm(cnt, 1);
         self.b.ins().store(mf_trusted(), ncnt, self.cpu, 72);
-        let masked = self.b.ins().band_imm(ncnt, 0x3FFF);
+        let masked = self.b.ins().band_imm(ncnt, 0xFFFF);
         let do_yield = self.b.create_block();
         let cont = self.b.create_block();
         self.b.ins().brif(masked, cont, &[], do_yield, &[]);
@@ -1071,6 +1287,31 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let m = ins.mnemonic();
         let pc = ins.ip() as u32;
         let next_pc = ins.next_ip() as u32;
+
+        // Invalidate cached direct comparison before any instruction that touches arithmetic flags.
+        if (ins.rflags_modified() & ALL_ARITH_FLAGS) != 0
+            || matches!(
+                m,
+                Mnemonic::Call
+                    | Mnemonic::Cpuid
+                    | Mnemonic::Sahf
+                    | Mnemonic::Popf
+                    | Mnemonic::Popfd
+                    | Mnemonic::Int
+                    | Mnemonic::Int3
+                    | Mnemonic::Into
+                    | Mnemonic::Fcomi
+                    | Mnemonic::Fucomi
+                    | Mnemonic::Fcomip
+                    | Mnemonic::Fucomip
+                    | Mnemonic::Comiss
+                    | Mnemonic::Ucomiss
+                    | Mnemonic::Comisd
+                    | Mnemonic::Ucomisd
+            )
+        {
+            self.last_cmp = None;
+        }
 
         // First check FP/SIMD (x87, MMX, SSE/SSE2).
         if self.try_lower_fp_simd(ins)? {
@@ -1265,6 +1506,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let r = self.b.ins().isub(a, b);
                 self.write_op_sized(ins, 0, r, sz);
                 self.set_sub_flags(a, b, r, None, sz, true);
+                let ma = self.mask_val(a, sz);
+                let mb = self.mask_val(b, sz);
+                self.last_cmp = Some(LastCmp::Sub { a: ma, b: mb, size: sz });
                 Ok(false)
             }
             Mnemonic::Sbb => {
@@ -1284,6 +1528,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().isub(a, b);
                 self.set_sub_flags(a, b, r, None, sz, true);
+                let ma = self.mask_val(a, sz);
+                let mb = self.mask_val(b, sz);
+                self.last_cmp = Some(LastCmp::Sub { a: ma, b: mb, size: sz });
                 Ok(false)
             }
             Mnemonic::Inc => {
@@ -1329,6 +1576,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let r = self.b.ins().band(a, b);
                 self.write_op_sized(ins, 0, r, sz);
                 self.set_logic_flags(r, sz);
+                let mr = self.mask_val(r, sz);
+                self.last_cmp = Some(LastCmp::Logic { res: mr, size: sz });
                 Ok(false)
             }
             Mnemonic::Or => {
@@ -1338,6 +1587,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let r = self.b.ins().bor(a, b);
                 self.write_op_sized(ins, 0, r, sz);
                 self.set_logic_flags(r, sz);
+                let mr = self.mask_val(r, sz);
+                self.last_cmp = Some(LastCmp::Logic { res: mr, size: sz });
                 Ok(false)
             }
             Mnemonic::Xor => {
@@ -1357,6 +1608,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     r
                 };
                 self.set_logic_flags(r, sz);
+                let mr = self.mask_val(r, sz);
+                self.last_cmp = Some(LastCmp::Logic { res: mr, size: sz });
                 Ok(false)
             }
             Mnemonic::Test => {
@@ -1365,6 +1618,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().band(a, b);
                 self.set_logic_flags(r, sz);
+                let mr = self.mask_val(r, sz);
+                self.last_cmp = Some(LastCmp::Logic { res: mr, size: sz });
                 Ok(false)
             }
 
@@ -1524,7 +1779,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | Mnemonic::Setp | Mnemonic::Setnp | Mnemonic::Setl | Mnemonic::Setge | Mnemonic::Setle
             | Mnemonic::Setg => {
                 let cc = Self::mnemonic_cc(m).unwrap();
-                let v = self.eval_cc(cc);
+                let b = self.eval_cc_bool(cc);
+                let v = self.b.ins().uextend(types::I32, b);
                 self.write_op_sized(ins, 0, v, 1);
                 Ok(false)
             }
@@ -1533,7 +1789,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | Mnemonic::Cmovp | Mnemonic::Cmovnp | Mnemonic::Cmovl | Mnemonic::Cmovge | Mnemonic::Cmovle
             | Mnemonic::Cmovg => {
                 let cc = Self::mnemonic_cc(m).unwrap();
-                let cond = self.eval_cc(cc);
+                let cond = self.eval_cc_bool(cc);
                 let sz = self.op_size(ins, 0);
                 let old = self.read_op_sized(ins, 0, sz);
                 let src = self.read_op_sized(ins, 1, sz);
@@ -1757,7 +2013,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | Mnemonic::Jp | Mnemonic::Jnp | Mnemonic::Jl | Mnemonic::Jge | Mnemonic::Jle
             | Mnemonic::Jg => {
                 let cc = Self::mnemonic_cc(m).unwrap();
-                let cond = self.eval_cc(cc);
+                let cond = self.eval_cc_bool(cc);
                 let target = ins.near_branch_target() as u32;
                 let taken_blk = if let Some(&b) = self.blocks.get(&target) {
                     if target <= pc {
@@ -1879,24 +2135,79 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Call => {
                 let ret_v = self.b.ins().iconst(types::I32, next_pc as i64);
-                let target_v = if matches!(ins.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16) {
-                    let t = ins.near_branch_target() as u32;
-                    // Special PIC idiom: `call $+5` simply pushes `next_pc` and falls through!
-                    if t == next_pc {
-                        self.push32(ret_v);
-                        return Ok(false);
-                    }
-                    self.b.ins().iconst(types::I32, t as i64)
-                } else {
-                    self.read_op32(ins, 0)
-                };
+                let (direct_target, target_v) =
+                    if matches!(ins.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16) {
+                        let t = ins.near_branch_target() as u32;
+                        // Special PIC idiom: `call $+5` simply pushes `next_pc` and falls through!
+                        if t == next_pc {
+                            self.push32(ret_v);
+                            return Ok(false);
+                        }
+                        (Some(t), self.b.ins().iconst(types::I32, t as i64))
+                    } else {
+                        (None, self.read_op32(ins, 0))
+                    };
                 self.push32(ret_v);
                 self.flush_all_touched_to_cpu();
+
+                // Inline probe-0 fast path into `main_table.slots` (eliminates Rust `ac_jit_call`
+                // trampoline, OnceLock, run_loop, and shared indirect-branch predictor contention
+                // on ~98% of calls; misses/imports/EH/tail-calls fall back to `ac_jit_call`).
+                let tbl_base = self.tbl_base.unwrap_or_else(|| {
+                    let tbl_gv = self.helper_gv(HelperId::MainTableSlots);
+                    self.b.ins().symbol_value(types::I64, tbl_gv)
+                });
+                let slot_ptr = if let Some(t) = direct_target {
+                    let idx = ((t.wrapping_mul(0x9E37_79B1)) >> 14) as usize & crate::arena::CACHE_MASK;
+                    let off_v = self.b.ins().iconst(types::I64, (idx * 16) as i64);
+                    self.b.ins().iadd(tbl_base, off_v)
+                } else {
+                    let h = self.b.ins().imul_imm(target_v, 0x9E37_79B1u32 as i64);
+                    let h = self.b.ins().ushr_imm(h, 14);
+                    let h = self.b.ins().band_imm(h, crate::arena::CACHE_MASK as i64);
+                    let h64 = self.b.ins().uextend(types::I64, h);
+                    let off = self.b.ins().ishl_imm(h64, 4);
+                    self.b.ins().iadd(tbl_base, off)
+                };
+
+                let slot_va = self.b.ins().load(types::I32, mf_trusted(), slot_ptr, 0);
+                let va_ok = self.b.ins().icmp(IntCC::Equal, slot_va, target_v);
+                let check_fn_blk = self.b.create_block();
+                let fast_call_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let slow_va = self.b.append_block_param(slow_blk, types::I32);
+                let done_blk = self.b.create_block();
+
+                let ba_target = [cranelift_codegen::ir::BlockArg::Value(target_v)];
+                self.b.ins().brif(va_ok, check_fn_blk, &[], slow_blk, &ba_target);
+
+                self.b.switch_to_block(check_fn_blk);
+                self.b.seal_block(check_fn_blk);
+                let fn_ptr = self.b.ins().load(types::I64, mf_trusted(), slot_ptr, 8);
+                self.b.ins().brif(fn_ptr, fast_call_blk, &[], slow_blk, &ba_target);
+
+                self.b.switch_to_block(fast_call_blk);
+                self.b.seal_block(fast_call_blk);
+                let call_inst = self
+                    .b
+                    .ins()
+                    .call_indirect(self.sig_jit_fn, fn_ptr, &[self.cpu, self.mem_base]);
+                let actual_ret = self.b.inst_results(call_inst)[0];
+                let ret_ok = self.b.ins().icmp(IntCC::Equal, actual_ret, ret_v);
+                let ba_actual = [cranelift_codegen::ir::BlockArg::Value(actual_ret)];
+                self.b.ins().brif(ret_ok, done_blk, &[], slow_blk, &ba_actual);
+
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
                 let gv = self.helper_gv(HelperId::CallGuest);
                 let fptr = self.b.ins().symbol_value(types::I64, gv);
                 self.b
                     .ins()
-                    .call_indirect(self.sig_call_guest, fptr, &[self.cpu, self.mem_base, target_v, ret_v]);
+                    .call_indirect(self.sig_call_guest, fptr, &[self.cpu, self.mem_base, slow_va, ret_v]);
+                self.b.ins().jump(done_blk, &[]);
+
+                self.b.switch_to_block(done_blk);
+                self.b.seal_block(done_blk);
                 self.reload_all_touched_from_cpu();
                 Ok(false)
             }
@@ -1910,11 +2221,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.write_gpr32(4, nesp);
                     }
                 }
+                // Win32 / MSVC x86-32 ABI: arithmetic flags are dead at RET (only flush DF if used).
                 self.flush_state_to_cpu(false);
                 self.b.ins().return_(&[ret_va]);
                 Ok(true)
             }
-            Mnemonic::Int3 | Mnemonic::Ud2 => {
+            Mnemonic::Int3 => {
+                // Non-fatal debug break / assert(false) in release binaries: treat as NOP.
+                Ok(false)
+            }
+            Mnemonic::Ud2 => {
                 let pcv = self.b.ins().iconst(types::I32, pc as i64);
                 let mid = self.b.ins().iconst(types::I32, m as u32 as i64);
                 let gv = self.helper_gv(HelperId::Unimpl);
@@ -2327,8 +2643,10 @@ pub fn compile_function_for_isa(
     decoded: &DecodedFunction,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<CompiledCode, String> {
-    let usage = compute_function_usage(decoded);
-    let live_flags = compute_live_flags(decoded);
+    let mut usage = compute_function_usage(decoded);
+    let (live_flags, entry_live_in, entry_kills_arith) = compute_live_flags(decoded);
+    usage.entry_reads_flags = entry_live_in != 0;
+    usage.entry_kills_arith = entry_kills_arith;
 
     let mut ctx = Context::new();
     ctx.func.name = UserFuncName::user(0, decoded.entry);
@@ -2351,6 +2669,12 @@ pub fn compile_function_for_isa(
         for i in 0..8 {
             regs[i] = b.declare_var(types::I32);
         }
+        let mut xmms = [Variable::from_u32(0); 8];
+        if usage.used_xmms != 0 {
+            for i in 0..8 {
+                xmms[i] = b.declare_var(types::I8X16);
+            }
+        }
         let cf = b.declare_var(types::I32);
         let zf = b.declare_var(types::I32);
         let sf = b.declare_var(types::I32);
@@ -2372,6 +2696,7 @@ pub fn compile_function_for_isa(
         };
 
         let sig_call_guest = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32], None);
+        let sig_jit_fn = mk_sig(&mut b, &[types::I64, types::I64], Some(types::I32));
         let sig_div32 = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32], None);
         let sig_mul_ext = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32], Some(types::I32));
         let sig_rep = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32, types::I32], None);
@@ -2394,6 +2719,9 @@ pub fn compile_function_for_isa(
             cpu,
             mem_base,
             regs,
+            xmms,
+            tbl_base: None,
+            last_cmp: None,
             cf,
             zf,
             sf,
@@ -2406,6 +2734,7 @@ pub fn compile_function_for_isa(
             usage,
             helper_gvs: [None; HELPER_COUNT],
             sig_call_guest,
+            sig_jit_fn,
             sig_div32,
             sig_mul_ext,
             sig_rep,
@@ -2428,6 +2757,7 @@ pub fn compile_function_for_isa(
         for &start_pc in &sorted_starts {
             let blk = lower.blocks[&start_pc];
             lower.b.switch_to_block(blk);
+            lower.last_cmp = None;
 
             let mut pc = start_pc;
             let mut terminated = false;

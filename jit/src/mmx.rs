@@ -451,6 +451,10 @@ pub const SSE_MINPD: u32 = 69;
 pub const SSE_MAXPD: u32 = 70;
 pub const SSE_FXSAVE: u32 = 71;
 pub const SSE_FXRSTOR: u32 = 72;
+pub const SSE_HADDPS: u32 = 73;
+pub const SSE_HADDPD: u32 = 74;
+pub const SSE_HSUBPS: u32 = 75;
+pub const SSE_HSUBPD: u32 = 76;
 
 #[inline]
 unsafe fn read_m128(mem_base: usize, ea: u32) -> [u8; 16] {
@@ -955,6 +959,39 @@ pub unsafe extern "C" fn ac_jit_sse_op(c: *mut RecompCpu, mem_base: usize, tag: 
                     16,
                 );
             }
+        }
+        SSE_HADDPS | SSE_HSUBPS => {
+            let a0 = f32::from_le_bytes(a[0..4].try_into().unwrap());
+            let a1 = f32::from_le_bytes(a[4..8].try_into().unwrap());
+            let a2 = f32::from_le_bytes(a[8..12].try_into().unwrap());
+            let a3 = f32::from_le_bytes(a[12..16].try_into().unwrap());
+            let b0 = f32::from_le_bytes(b[0..4].try_into().unwrap());
+            let b1 = f32::from_le_bytes(b[4..8].try_into().unwrap());
+            let b2 = f32::from_le_bytes(b[8..12].try_into().unwrap());
+            let b3 = f32::from_le_bytes(b[12..16].try_into().unwrap());
+            let r = if op == SSE_HADDPS {
+                [a0 + a1, a2 + a3, b0 + b1, b2 + b3]
+            } else {
+                [a0 - a1, a2 - a3, b0 - b1, b2 - b3]
+            };
+            for i in 0..4 {
+                out[i * 4..i * 4 + 4].copy_from_slice(&r[i].to_le_bytes());
+            }
+            cpu.c_xmm[dst] = out;
+        }
+        SSE_HADDPD | SSE_HSUBPD => {
+            let a0 = f64::from_le_bytes(a[0..8].try_into().unwrap());
+            let a1 = f64::from_le_bytes(a[8..16].try_into().unwrap());
+            let b0 = f64::from_le_bytes(b[0..8].try_into().unwrap());
+            let b1 = f64::from_le_bytes(b[8..16].try_into().unwrap());
+            let (r0, r1) = if op == SSE_HADDPD {
+                (a0 + a1, b0 + b1)
+            } else {
+                (a0 - a1, b0 - b1)
+            };
+            out[0..8].copy_from_slice(&r0.to_le_bytes());
+            out[8..16].copy_from_slice(&r1.to_le_bytes());
+            cpu.c_xmm[dst] = out;
         }
         _ => {}
     }

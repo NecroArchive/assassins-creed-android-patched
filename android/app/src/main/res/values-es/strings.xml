@@ -21,6 +21,8 @@
     <string name="btn_pick_zip">"ELEGIR ARCHIVO ZIP"</string>
     <string name="setting_line">"%1$s:  %2$s"</string>
     <string name="set_lang">"Idioma"</string>
+    <string name="set_driver">"Controlador Vulkan"</string>
+    <string name="set_driver_vals">"Auto (Turnip)|Turnip|Sistema"</string>
     <string name="set_fps">"Fotogramas por segundo"</string>
     <string name="set_fps_vals">"30 fps (recomendado, como el original)|60 fps (varía en multitudes)"</string>
     <string name="set_touch">"Controles táctiles"</string>

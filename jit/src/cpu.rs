@@ -90,6 +90,7 @@ pub const OFF_FPU_CW: i32 = 84;
 pub const OFF_MM: i32 = 88;
 pub const OFF_XMM: i32 = 160;
 pub const OFF_ST_WIN: i32 = 1344;
+pub const OFF_ST_I64_WIN: i32 = 3392;
 
 impl RecompCpu {
     #[inline(always)]

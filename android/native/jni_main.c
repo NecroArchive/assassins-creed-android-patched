@@ -64,31 +64,59 @@ static void fatal_hold(const char *why) {
     for (;;) pause();
 }
 
+extern const char *acGetVulkanDriverSummary(void);
+static unsigned long g_ram_mb;
+static int g_dxvk_vram_mb;
 static void *boot(void *arg) {
     (void)arg;
     tm_path_set_roots(g_paths[1], g_paths[2], g_paths[3]);
     char lp[1100]; snprintf(lp, sizeof lp, "%s/acrecomp.log", g_paths[2]);
     g_logfile = fopen(lp, "w");
+    TM_INFO("%s", acGetVulkanDriverSummary());
+    TM_INFO("device RAM: %lu MB (DXVK maxAvailableMemory=%d MB, lowRamMode=%s)",
+            g_ram_mb, g_dxvk_vram_mb, (g_ram_mb > 0 && g_ram_mb <= 6656) ? "on" : "off");
     int r = tm_run(g_paths[0]);
     tm_status("Guest entry returned %d", r);
     return NULL;
 }
 
 static void rumble_init(JNIEnv *env, jclass c);
+extern void acLoadCustomVulkanDriver(const char *tempDir);
 JNIEXPORT void JNICALL Java_ch_plum_acrecomp_MainActivity_nativeStart(JNIEnv *env, jclass c, jstring exe, jstring game, jstring user, jstring temp) {
     (void)c;
     jstring s[4] = { exe, game, user, temp };
     for (int i = 0; i < 4; i++) { const char *u = (*env)->GetStringUTFChars(env, s[i], NULL); snprintf(g_paths[i], 1024, "%s", u); (*env)->ReleaseStringUTFChars(env, s[i], u); }
+    acLoadCustomVulkanDriver(g_paths[3]);
     /* DXVK writes its log and pipeline state cache next to the user data
      * (the process working directory is not writable on Android). */
     setenv("DXVK_LOG_PATH", g_paths[2], 1);
     setenv("DXVK_STATE_CACHE_PATH", g_paths[2], 1);
-    /* Image quality on top of the game's own maximum settings: 16x anisotropic filtering (cheap on
-     * mobile GPUs). A dxvk.conf given for development (DXVK_CONFIG_FILE) takes its place. */
+    /* Image quality + unified-memory RAM tuning for Android (critical on 6 GB devices):
+     * - 16x anisotropic filtering (cheap on mobile GPUs)
+     * - evictManagedOnUnlock = True frees redundant system-RAM staging copies of D3DPOOL_MANAGED
+     *   textures/buffers on UMA phones, nearly halving graphics RAM during level loads
+     * - maxAvailableMemory scaled to host RAM instead of DXVK's 4096 MB default
+     * - cap shader compiler threads on <= 6 GB phones to prevent peak load-time OOM spikes.
+     * A dxvk.conf given for development (DXVK_CONFIG_FILE) takes its place. */
+    {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long psize = sysconf(_SC_PAGESIZE);
+        g_ram_mb = (pages > 0 && psize > 0) ? (unsigned long)(((uint64_t)pages * (uint64_t)psize) >> 20) : 0;
+        g_dxvk_vram_mb = (g_ram_mb > 0 && g_ram_mb <= 6656) ? 512 : (g_ram_mb > 0 && g_ram_mb <= 8704) ? 1024 : 2048;
+    }
     if (!getenv("DXVK_CONFIG_FILE")) {
         char cp[1100]; snprintf(cp, sizeof cp, "%s/dxvk-ac.conf", g_paths[2]);
         FILE *cf = fopen(cp, "w");
-        if (cf) { fputs("d3d9.samplerAnisotropy = 16\n", cf); fclose(cf); setenv("DXVK_CONFIG_FILE", cp, 1); }
+        if (cf) {
+            fprintf(cf, "d3d9.samplerAnisotropy = 16\n");
+            fprintf(cf, "d3d9.maxAvailableMemory = %d\n", g_dxvk_vram_mb);
+            if (g_ram_mb > 0 && g_ram_mb <= 6656) {
+                fprintf(cf, "d3d9.evictManagedOnUnlock = True\n");
+                fprintf(cf, "dxvk.numCompilerThreads = 2\n");
+            }
+            fclose(cf);
+            setenv("DXVK_CONFIG_FILE", cp, 1);
+        }
     }
     /* DXVK, OpenAL Soft and the C++ runtime report on stderr, which goes nowhere
      * on Android: keep it next to the runtime log. */

@@ -232,6 +232,13 @@ fn set_eflags_cmp(cpu: &mut RecompCpu, a: f64, b: f64) {
     cpu.c_flag_k = fl;
 }
 
+/// Cold slow-path helper called by inline x87 push/pop only when `c_fp_sp` approaches
+/// the edges of the 256-slot sliding window (`<= 8` or `> 247`).
+#[no_mangle]
+pub unsafe extern "C" fn ac_jit_fp_recenter(c: *mut RecompCpu) {
+    (*c).fp_ensure_window();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_x87_op(c: *mut RecompCpu, mem_base: usize, tag: u32, ea: u32) {
     let cpu = &mut *c;

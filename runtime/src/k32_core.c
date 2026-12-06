@@ -265,6 +265,15 @@ static void shim_LocalFree(void) { tm_heap_free(tm_heap_process(), 0, ARG(0)); R
 
 static void fill_memstatus(uint32_t p, int ex) {
     uint64_t total = 3ull << 30, avail = 2ull << 30;
+    long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        uint64_t host_bytes = (uint64_t)pages * (uint64_t)psize;
+        if (host_bytes <= (6656ull << 20)) {
+            /* Keep reported physical RAM conservative on <= 6 GB Android phones. */
+            total = 2ull << 30;
+            avail = 1280ull << 20;
+        }
+    }
     if (ex) {
         wr32(p + 4, 40);                    /* dwMemoryLoad */
         memcpy(G2H(p + 8), &total, 8);       /* TotalPhys */
@@ -274,7 +283,7 @@ static void fill_memstatus(uint32_t p, int ex) {
         memcpy(G2H(p + 40), &tv, 8); memcpy(G2H(p + 48), &av, 8); memcpy(G2H(p + 56), &z, 8);
     } else {
         wr32(p + 0, 32); wr32(p + 4, 40);
-        wr32(p + 8, 0xC0000000u); wr32(p + 12, 0x80000000u);
+        wr32(p + 8, (uint32_t)total); wr32(p + 12, (uint32_t)avail);
         wr32(p + 16, 0xFFFFFFFFu); wr32(p + 20, 0xC0000000u);
         wr32(p + 24, 0xF0000000u); wr32(p + 28, 0xC0000000u);
     }

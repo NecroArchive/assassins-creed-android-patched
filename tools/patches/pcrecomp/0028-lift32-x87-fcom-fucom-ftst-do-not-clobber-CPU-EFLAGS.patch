@@ -1,0 +1,80 @@
+From 8b287320c8649bda712571cfac11cf826ea99341 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Thu, 3 Dec 2026 22:36:38 +0100
+Subject: [PATCH] lift32: x87 fcom/fucom/ftst do not clobber CPU EFLAGS (fixes
+ Flash _width/_height)
+
+---
+ tools/lift/lift32.py | 29 ++++++++++++-----------------
+ 1 file changed, 12 insertions(+), 17 deletions(-)
+
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 545d17a..6a34eb7 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -863,12 +863,12 @@ class Lifter:
+         elif m == 'pause':
+             lines.append(f"RECOMP_REGS_OUT(); if (recomp_yield_hook) recomp_yield_hook(); RECOMP_REGS_IN(); {comment}")
+ 
+-        elif m in ('fcomi', 'fcompi', 'fucomi', 'fucompi'):
++        elif m in ('fcomi', 'fcompi', 'fcomip', 'fucomi', 'fucompi', 'fucomip'):
+             # compare ST(0) with ST(i) straight into ZF/PF/CF
+             mm_ = re.search(r'st\((\d)\)\s*$', insn.op_str)
+             i = int(mm_.group(1)) if mm_ else 1
+             lines.append(f"_flag_a = simd_comi_eflags(_st[0], _st[{i}]); _flag_b = 0; _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; {comment}")
+-            if m.endswith('pi'):
++            if m.endswith(('pi', 'ip')):
+                 lines.append("(void)fp_pop();")
+             self._flag_state = ('eflags', "_flag_a, _flag_b")
+             self._flag_seq += 1
+@@ -1782,15 +1782,16 @@ class Lifter:
+         # compare never ran (so _fpu_cmp kept its last value) and its two pops
+         # never happened, leaking two x87 slots per call. The Movies has 3,244
+         # of them; its audio code read every position/length ratio as 1.0.
+-        elif m in ('fcomip', 'fucomip', 'fcompp', 'fucompp'):
++        # x87 compares (fcom/fcomp/fucom/fucomp/fcompp/fucompp) write ONLY the
++        # x87 status word (C3/C2/C0 via _fpu_cmp) -- they NEVER touch CPU EFLAGS.
++        # fnstsw reads _fpu_cmp into AX, and test/sahf transfers it to EFLAGS.
++        # Clobbering _flag_state/_flag_k here broke MSVC schedules that place an
++        # x87 compare between an integer cmp and its jcc (e.g. Flash's _width vs
++        # _height dispatch in AC2: `cmp [ebp+8], 8; fldz; fld st(0); fucomp st(3);
++        # fnstsw ax; jne`, where setting _width jumped into the _height branch).
++        elif m in ('fcompp', 'fucompp'):
+             lines.append(f"_fpu_cmp = FPU_CMP(_st[0], _st[1]); {comment}")
+-            if m in ('fcompp', 'fucompp'):
+-                lines.append(f"fp_pop(); fp_pop();")
+-            else:
+-                lines.append(f"fp_pop();")
+-            lines.append("_flag_a = (uint32_t)_fpu_cmp; _flag_b = 0;")
+-            self._flag_state = ('fcom', '_fpu_cmp')
+-            self._flag_seq += 1
++            lines.append(f"fp_pop(); fp_pop();")
+ 
+         elif m in ('fcom', 'fcomp', 'fucom', 'fucomp'):
+             if ops:
+@@ -1800,9 +1801,6 @@ class Lifter:
+                 lines.append(f"_fpu_cmp = FPU_CMP(_st[0], _st[1]); {comment}")
+             if m in ('fcomp', 'fucomp'):
+                 lines.append(f"fp_pop();")
+-            lines.append("_flag_a = (uint32_t)_fpu_cmp; _flag_b = 0;")
+-            self._flag_state = ('fcom', '_fpu_cmp')
+-            self._flag_seq += 1
+ 
+         elif m == 'fnstsw' or m == 'fstsw':
+             # The x87 status word, built from the last compare.
+@@ -1912,11 +1910,8 @@ class Lifter:
+             lines.append(f"SET_LO8(eax, MEM8(ebx + LO8(eax))); {comment}")
+ 
+         elif m == 'ftst':
+-            # Compare ST(0) with 0.0. Same -1/0/1 convention as fcom, which is
+-            # what the flag-consumer path already reads.
++            # Compare ST(0) with 0.0 into x87 status word only (never CPU EFLAGS).
+             lines.append(f"_fpu_cmp = FPU_CMP(_st[0], 0.0); {comment}")
+-            self._flag_state = ('fcom', '_fpu_cmp')
+-            self._flag_seq += 1
+ 
+         elif m == 'fldl2e':
+             lines.append(f"fp_push(1.4426950408889634); /* log2(e) */ {comment}")
+-- 
+2.54.1
+

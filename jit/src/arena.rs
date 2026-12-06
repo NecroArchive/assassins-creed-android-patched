@@ -7,14 +7,18 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 18; // 262,144 slots (~4 MiB)
-const CACHE_MASK: usize = CACHE_SLOTS - 1;
+pub const CACHE_SLOTS: usize = 1 << 18; // 262,144 slots (~4 MiB)
+pub const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
-struct Slot {
-    target: AtomicU32,
-    fn_ptr: AtomicPtr<u8>,
+#[repr(C)]
+pub struct Slot {
+    pub target: AtomicU32,
+    _pad: u32,
+    pub fn_ptr: AtomicPtr<u8>,
 }
+
+const _: () = assert!(core::mem::size_of::<Slot>() == 16);
 
 pub struct CodeTable {
     slots: Box<[Slot]>,
@@ -27,6 +31,7 @@ impl CodeTable {
         for _ in 0..CACHE_SLOTS {
             v.push(Slot {
                 target: AtomicU32::new(0),
+                _pad: 0,
                 fn_ptr: AtomicPtr::new(ptr::null_mut()),
             });
         }
@@ -34,6 +39,11 @@ impl CodeTable {
             slots: v.into_boxed_slice(),
             fallback: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline(always)]
+    pub fn slots_ptr(&self) -> *const Slot {
+        self.slots.as_ptr()
     }
 
     #[inline(always)]
@@ -187,6 +197,99 @@ impl WxArena {
         clear_icache(dst, code.len());
         slab.used = end_off;
         Ok(dst)
+    }
+
+    /// Batch-emit many cached code blobs while keeping each newly allocated slab RW until full,
+    /// cutting warm-cache startup `mprotect` syscalls from ~50,000 down to ~10.
+    pub fn emit_batch(&self, items: &[&[u8]]) -> Result<Vec<*const u8>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return Ok(out);
+        }
+        let mut slabs = self.slabs.lock().unwrap();
+        let mut cur_rw_start: Option<usize> = None;
+
+        let flush_slab = |slab: &Slab, start_off: usize, page_size: usize| -> Result<(), String> {
+            if slab.used <= start_off {
+                return Ok(());
+            }
+            let page_start = start_off & !(page_size - 1);
+            let page_end = (slab.used + page_size - 1) & !(page_size - 1);
+            let prot_ptr = unsafe { slab.base.add(page_start) };
+            let prot_len = page_end - page_start;
+            if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+                return Err("mprotect RX failed in batch".into());
+            }
+            clear_icache(unsafe { slab.base.add(start_off) }, slab.used - start_off);
+            Ok(())
+        };
+
+        for &code in items {
+            if code.is_empty() {
+                return Err("empty machine code".into());
+            }
+            let need = (code.len() + 15) & !15;
+            let has_room = slabs.last().map(|s| s.used + need <= s.len).unwrap_or(false);
+            if !has_room {
+                if let Some(st) = cur_rw_start.take() {
+                    if let Some(prev) = slabs.last() {
+                        flush_slab(prev, st, self.page_size)?;
+                    }
+                }
+                let size = (need.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
+                let p = unsafe {
+                    libc::mmap(
+                        ptr::null_mut(),
+                        size,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    return Err(format!("mmap W^X batch slab failed (size={size})"));
+                }
+                slabs.push(Slab {
+                    base: p as *mut u8,
+                    len: size,
+                    used: 0,
+                });
+                cur_rw_start = Some(0);
+            } else if cur_rw_start.is_none() {
+                let slab = slabs.last().unwrap();
+                let st = slab.used;
+                let page_start = st & !(self.page_size - 1);
+                if unsafe {
+                    libc::mprotect(
+                        slab.base.add(page_start) as *mut _,
+                        slab.len - page_start,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                } != 0
+                {
+                    return Err("mprotect RW failed in batch".into());
+                }
+                cur_rw_start = Some(st);
+            }
+            let slab = slabs.last_mut().unwrap();
+            let dst = unsafe { slab.base.add(slab.used) };
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                if need > code.len() {
+                    ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+                }
+            }
+            slab.used += need;
+            out.push(dst as *const u8);
+        }
+
+        if let Some(st) = cur_rw_start {
+            if let Some(last) = slabs.last() {
+                flush_slab(last, st, self.page_size)?;
+            }
+        }
+        Ok(out)
     }
 }
 
