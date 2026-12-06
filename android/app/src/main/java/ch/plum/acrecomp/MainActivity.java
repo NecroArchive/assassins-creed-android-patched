@@ -634,9 +634,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lastPresentCount = 0;
         lastPresentTime = SystemClock.elapsedRealtime();
 
-        // Turip load
+        // Load imported Turnip driver only when Vulkan driver setting is "auto" or "turnip"
+        String vkDriver = Launcher.get(prefs, "driver");
         String turnipSo = prefs.getString("turnip_so", null);
-        if (turnipSo != null && new File(turnipSo).isFile()) {
+        if (!"system".equals(vkDriver) && turnipSo != null && new File(turnipSo).isFile()) {
             boolean ok = nativeLoadVulkanDriver(turnipSo);
             Log.i(TAG, "Turnip driver (" + turnipSo + ") loaded=" + ok);
         }

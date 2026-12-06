@@ -1,5 +1,5 @@
 package ch.plum.acrecomp;
-import java.io.File;
+
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
@@ -198,13 +198,7 @@ final class Launcher {
         leave();
         page = "main";
         panel.removeAllViews();
-        View play = button(S.t(R.string.btn_play), true, x -> {
-            if (ready) {
-                File extDir = a.getExternalFilesDir(null);
-                if (extDir != null) configureGameIni(extDir);
-                act.play();
-            }
-        });
+        View play = button(S.t(R.string.btn_play), true, x -> { if (ready) act.play(); });
         play.setEnabled(ready);
         play.setAlpha(ready ? 1f : 0.35f);
         panel.addView(play);
@@ -433,72 +427,4 @@ final class Launcher {
             p.setShader(null);
         }
     }
-
-    static void configureGameIni(File root) {
-        File[] candidates = {
-            new File(root, "user/AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini"),
-            new File(root, "user/Users/Player/AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini"),
-            new File(root, "AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini")
-        };
-        for (File ini : candidates) {
-            try {
-                File parent = ini.getParentFile();
-                if (parent != null && !parent.exists()) parent.mkdirs();
-
-                String content = "";
-                if (ini.exists()) {
-                    byte[] raw = new byte[(int) ini.length()];
-                    try (java.io.FileInputStream fis = new java.io.FileInputStream(ini)) {
-                        int n = fis.read(raw);
-                        if (n > 0) content = new String(raw, 0, n, "UTF-8");
-                    }
-                }
-
-                content = setIniKey(content, "Graphics", "PostFX", "0");
-                content = setIniKey(content, "Graphics", "Multisampling", "0");
-                content = setIniKey(content, "Graphics", "VSynch", "0");
-
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(ini)) {
-                    fos.write(content.getBytes("UTF-8"));
-                }
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    static String setIniKey(String ini, String section, String key, String value) {
-        String header = "[" + section + "]";
-        String lineEntry = key + "=" + value;
-        String[] lines = ini.isEmpty() ? new String[0] : ini.split("\\r?\\n");
-        StringBuilder sb = new StringBuilder();
-        boolean inSection = false;
-        boolean sectionFound = false;
-        boolean keyUpdated = false;
-
-        for (String line : lines) {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-                if (inSection && !keyUpdated) {
-                    sb.append(lineEntry).append("\r\n");
-                    keyUpdated = true;
-                }
-                inSection = trimmed.equalsIgnoreCase(header);
-                if (inSection) sectionFound = true;
-                sb.append(line).append("\r\n");
-            } else if (inSection && trimmed.toLowerCase().startsWith(key.toLowerCase() + "=")) {
-                sb.append(lineEntry).append("\r\n");
-                keyUpdated = true;
-            } else {
-                sb.append(line).append("\r\n");
-            }
-        }
-
-        if (!sectionFound) {
-            sb.append(header).append("\r\n").append(lineEntry).append("\r\n");
-        } else if (inSection && !keyUpdated) {
-            sb.append(lineEntry).append("\r\n");
-        }
-        return sb.toString();
-    }
-
 }
