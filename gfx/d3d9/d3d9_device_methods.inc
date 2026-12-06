@@ -25,7 +25,6 @@ case 32:{*argumentCount=3;return device->GetRenderTargetData(nativeObject<IDirec
 case 33:{*argumentCount=3;return device->GetFrontBufferData(static_cast<UINT>(args[1]),nativeObject<IDirect3DSurface9>(args[2]));}
 case 35:{*argumentCount=4;return device->ColorFill(nativeObject<IDirect3DSurface9>(args[1]),static_cast<const RECT*>(pointer(args[2])),static_cast<D3DCOLOR>(args[3]));}
 case 36:{*argumentCount=7;IDirect3DSurface9* object5=nullptr;if(args[6])throw std::runtime_error("D3D9 shared resource handles pending");HRESULT status=device->CreateOffscreenPlainSurface(static_cast<UINT>(args[1]),static_cast<UINT>(args[2]),static_cast<D3DFORMAT>(args[3]),static_cast<D3DPOOL>(args[4]),args[5]?&object5:nullptr,nullptr);if(args[5])write(args[5],SUCCEEDED(status)?wrap(object5,Kind::Surface):0);return status;}
-case 37:{*argumentCount=3;return device->SetRenderTarget(static_cast<DWORD>(args[1]),nativeObject<IDirect3DSurface9>(args[2]));}
 case 38:{*argumentCount=3;IDirect3DSurface9* object2=nullptr;HRESULT status=device->GetRenderTarget(static_cast<DWORD>(args[1]),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::Surface):0);return status;}
 case 39:{*argumentCount=2;return device->SetDepthStencilSurface(nativeObject<IDirect3DSurface9>(args[1]));}
 case 40:{*argumentCount=2;IDirect3DSurface9* object1=nullptr;HRESULT status=device->GetDepthStencilSurface(args[1]?&object1:nullptr);if(args[1]){uint32_t address=SUCCEEDED(status)?wrap(object1,Kind::Surface):0;write(args[1],address);retainInitialDepthDescriptor(args[1],address);}return status;}
@@ -66,7 +65,6 @@ case 77:{*argumentCount=2;return device->SetSoftwareVertexProcessing(static_cast
 case 78:{*argumentCount=1;return device->GetSoftwareVertexProcessing();}
 case 79:{*argumentCount=2;return device->SetNPatchMode(floatValue(args[1]));}
 case 80:{*argumentCount=1;return floatBits(device->GetNPatchMode());}
-case 81:{*argumentCount=4;return device->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]));}
 case 85:{*argumentCount=7;return device->ProcessVertices(static_cast<UINT>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]),nativeObject<IDirect3DVertexBuffer9>(args[4]),nativeObject<IDirect3DVertexDeclaration9>(args[5]),static_cast<DWORD>(args[6]));}
 case 86:{*argumentCount=3;IDirect3DVertexDeclaration9* object2=nullptr;noteVertexDeclaration(static_cast<const D3DVERTEXELEMENT9*>(pointer(args[1])));HRESULT status=device->CreateVertexDeclaration(static_cast<const D3DVERTEXELEMENT9*>(pointer(args[1])),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::Declaration):0);return status;}
 case 87:{*argumentCount=2;return device->SetVertexDeclaration(nativeObject<IDirect3DVertexDeclaration9>(args[1]));}
@@ -88,7 +86,6 @@ case 105:{*argumentCount=2;IDirect3DIndexBuffer9* object1=nullptr;HRESULT status
 case 106:{*argumentCount=3;IDirect3DPixelShader9* object2=nullptr;HRESULT status=device->CreatePixelShader(static_cast<const DWORD*>(pointer(args[1])),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::PixelShader):0);return status;}
 case 107:{*argumentCount=2;return device->SetPixelShader(nativeObject<IDirect3DPixelShader9>(args[1]));}
 case 108:{*argumentCount=2;IDirect3DPixelShader9* object1=nullptr;HRESULT status=device->GetPixelShader(args[1]?&object1:nullptr);if(args[1])write(args[1],SUCCEEDED(status)?wrap(object1,Kind::PixelShader):0);return status;}
-case 109:{*argumentCount=4;return device->SetPixelShaderConstantF(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 110:{*argumentCount=4;return device->GetPixelShaderConstantF(static_cast<UINT>(args[1]),static_cast<float*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 111:{*argumentCount=4;return device->SetPixelShaderConstantI(static_cast<UINT>(args[1]),static_cast<const int*>(pointer(args[2])),static_cast<UINT>(args[3]));}
 case 112:{*argumentCount=4;return device->GetPixelShaderConstantI(static_cast<UINT>(args[1]),static_cast<int*>(pointer(args[2])),static_cast<UINT>(args[3]));}

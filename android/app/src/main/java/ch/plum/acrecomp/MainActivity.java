@@ -616,6 +616,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
         if (!envs.contains(";AC_ENHANCE=")) nativeSetEnv("AC_ENHANCE", Launcher.get(prefs, "enhance"));
         if (!envs.contains(";AC_HALF_RES=")) nativeSetEnv("AC_HALF_RES", Launcher.get(prefs, "halfres"));
+        if (!envs.contains(";AC_MSAA=")) nativeSetEnv("AC_MSAA", Launcher.get(prefs, "msaa"));
         File dxvkCache = new File(getCacheDir(), "dxvk-cache");
         dxvkCache.mkdirs();
         nativeSetEnv("DXVK_STATE_CACHE", "1");

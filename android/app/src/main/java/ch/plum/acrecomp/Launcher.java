@@ -1,5 +1,5 @@
 package ch.plum.acrecomp;
-
+import java.io.File;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
@@ -198,7 +198,13 @@ final class Launcher {
         leave();
         page = "main";
         panel.removeAllViews();
-        View play = button(S.t(R.string.btn_play), true, x -> { if (ready) act.play(); });
+        View play = button(S.t(R.string.btn_play), true, x -> {
+            if (ready) {
+                File extDir = a.getExternalFilesDir(null);
+                if (extDir != null) configureGameIni(extDir);
+                act.play();
+            }
+        });
         play.setEnabled(ready);
         play.setAlpha(ready ? 1f : 0.35f);
         panel.addView(play);
@@ -223,18 +229,19 @@ final class Launcher {
     }
 
     // settings: key, labelRes, values (stored), labelsRes (0 = custom inline labels)
-    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "halfres", "enhance", "hud", "log" };
-    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, 0, 0, 0, R.string.set_log };
+    static final String[] SETTING_KEYS = { "lang", "fps", "touch", "halfres", "msaa", "enhance", "hud", "log" };
+    static final int[] SETTING_LABELS = { R.string.set_lang, R.string.set_fps, R.string.set_touch, 0, 0, 0, 0, R.string.set_log };
     static final String[] SETTING_VALS = {
             "English|German|French|Italian|Spanish",
             "30|60",
             "auto|on|off",
             "100s|50s|0",
+            "0|2|4|8",
             "1|0",
             "1|0",
             "0|1",
     };
-    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, 0, 0, 0, R.string.set_log_vals };
+    static final int[] SETTING_VAL_LABELS = { 0, R.string.set_fps_vals, R.string.set_touch_vals, 0, 0, 0, 0, R.string.set_log_vals };
     static final String[] LANG_NAMES = { "English", "Deutsch", "Français", "Italiano", "Español" };
 
     static String get(SharedPreferences p, String key) {
@@ -253,19 +260,59 @@ final class Launcher {
         }
     }
 
+    void applyAutoPreset() {
+        String gpu = android.opengl.GLES20.glGetString(android.opengl.GLES20.GL_RENDERER);
+        if (gpu == null) gpu = android.os.Build.HARDWARE + " " + android.os.Build.SOC_MODEL;
+        String g = gpu.toLowerCase(java.util.Locale.US);
+
+        android.app.ActivityManager am = (android.app.ActivityManager) a.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+        android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+        if (am != null) am.getMemoryInfo(mi);
+        long ramGb = mi.totalMem / (1024L * 1024L * 1024L);
+
+        boolean flagship = g.contains("adreno (tm) 8") || g.contains("adreno (tm) 75") || g.contains("adreno (tm) 74")
+                || g.contains("adreno (tm) 73") || g.contains("immortalis") || g.contains("g720") || g.contains("g715")
+                || g.contains("xclipse 94") || g.contains("xclipse 92");
+        boolean midrange = g.contains("adreno (tm) 7") || g.contains("adreno (tm) 66") || g.contains("adreno (tm) 65")
+                || g.contains("g78") || g.contains("g615") || g.contains("g610");
+
+        String resVal, msaaVal, fpsVal, tier;
+        if (flagship && ramGb >= 7) {
+            resVal = "100s"; msaaVal = "2"; fpsVal = "60"; tier = "Flagship";
+        } else if ((flagship || midrange) && ramGb >= 5) {
+            resVal = "50s"; msaaVal = "2"; fpsVal = "60"; tier = "High";
+        } else {
+            resVal = "50s"; msaaVal = "0"; fpsVal = "30"; tier = "Balanced";
+        }
+
+        prefs.edit()
+                .putString("halfres", resVal)
+                .putString("msaa", msaaVal)
+                .putString("fps", fpsVal)
+                .putString("enhance", "1")
+                .apply();
+        setStatusNotice("Applied " + tier + " preset (" + (resVal.equals("100s") ? "100% SGSR" : "50% SGSR") + ", MSAA " + (msaaVal.equals("0") ? "Off" : msaaVal + "x") + ", " + fpsVal + " FPS)");
+    }
+
     void showSettings() {
         leave();
         page = "settings";
         panel.removeAllViews();
         View first = null;
+        panel.addView(button("Auto-Configure for This Device", true, x -> {
+            applyAutoPreset();
+            showSettings();
+        }));
         for (int idx = 0; idx < SETTING_KEYS.length; idx++) {
             final String key = SETTING_KEYS[idx];
             final int labelRes = SETTING_LABELS[idx];
             final String[] vals = SETTING_VALS[idx].split("\\|");
             final String[] labels = key.equals("halfres") ? new String[] { "100% (SGSR)", "50% (SGSR)", "100% Native" }
+                    : key.equals("msaa") ? new String[] { "Off", "2x", "4x", "8x" }
                     : (key.equals("enhance") || key.equals("hud")) ? new String[] { "On", "Off" }
                     : (SETTING_VAL_LABELS[idx] == 0 ? LANG_NAMES : S.list(SETTING_VAL_LABELS[idx]));
             final String titleText = key.equals("halfres") ? "Resolution"
+                    : key.equals("msaa") ? "Anti-Aliasing (MSAA)"
                     : key.equals("enhance") ? "HDR & Clarity"
                     : key.equals("hud") ? "Performance HUD"
                     : S.t(labelRes);
@@ -384,4 +431,72 @@ final class Launcher {
             p.setShader(null);
         }
     }
+
+    static void configureGameIni(File root) {
+        File[] candidates = {
+            new File(root, "user/AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini"),
+            new File(root, "user/Users/Player/AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini"),
+            new File(root, "AppData/Roaming/Ubisoft/Assassin's Creed/Assassin.ini")
+        };
+        for (File ini : candidates) {
+            try {
+                File parent = ini.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+
+                String content = "";
+                if (ini.exists()) {
+                    byte[] raw = new byte[(int) ini.length()];
+                    try (java.io.FileInputStream fis = new java.io.FileInputStream(ini)) {
+                        int n = fis.read(raw);
+                        if (n > 0) content = new String(raw, 0, n, "UTF-8");
+                    }
+                }
+
+                content = setIniKey(content, "Graphics", "PostFX", "0");
+                content = setIniKey(content, "Graphics", "Multisampling", "0");
+                content = setIniKey(content, "Graphics", "VSynch", "0");
+
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(ini)) {
+                    fos.write(content.getBytes("UTF-8"));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    static String setIniKey(String ini, String section, String key, String value) {
+        String header = "[" + section + "]";
+        String lineEntry = key + "=" + value;
+        String[] lines = ini.isEmpty() ? new String[0] : ini.split("\\r?\\n");
+        StringBuilder sb = new StringBuilder();
+        boolean inSection = false;
+        boolean sectionFound = false;
+        boolean keyUpdated = false;
+
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (inSection && !keyUpdated) {
+                    sb.append(lineEntry).append("\r\n");
+                    keyUpdated = true;
+                }
+                inSection = trimmed.equalsIgnoreCase(header);
+                if (inSection) sectionFound = true;
+                sb.append(line).append("\r\n");
+            } else if (inSection && trimmed.toLowerCase().startsWith(key.toLowerCase() + "=")) {
+                sb.append(lineEntry).append("\r\n");
+                keyUpdated = true;
+            } else {
+                sb.append(line).append("\r\n");
+            }
+        }
+
+        if (!sectionFound) {
+            sb.append(header).append("\r\n").append(lineEntry).append("\r\n");
+        } else if (inSection && !keyUpdated) {
+            sb.append(lineEntry).append("\r\n");
+        }
+        return sb.toString();
+    }
+
 }
