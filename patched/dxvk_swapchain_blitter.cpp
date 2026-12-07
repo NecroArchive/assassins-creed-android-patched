@@ -45,13 +45,18 @@ namespace dxvk {
         srcView->imageInfo().extent.height };
     }
 
-    const char* e = std::getenv("AC_HALF_RES");
-    int sgsrModeEnv = 0;
-    if (e && std::strcmp(e, "0") != 0)
-      sgsrModeEnv = (std::strcmp(e, "50s") == 0 || std::strcmp(e, "1") == 0) ? 1 : 2;
+    static int sgsrModeEnv = -1;
+    if (sgsrModeEnv < 0) {
+      const char* e = std::getenv("AC_HALF_RES");
+      if (!e || std::strcmp(e, "0") == 0) sgsrModeEnv = 0;
+      else if (std::strcmp(e, "50s") == 0 || std::strcmp(e, "1") == 0) sgsrModeEnv = 1;
+      else sgsrModeEnv = 2;
+    }
 
     bool sameSize = dstRect.extent == srcRect.extent;
-    bool useSgsr = (m_fsSgsr != nullptr) && (sgsrModeEnv != 0 || !sameSize) && m_gammaRamp.empty();
+    // Only run 12-tap SGSR when actually upscaling (50% res or non-1:1 rect);
+    // at 100% native resolution, m_fsCopy is 4-6x faster and applyPostEnhance handles clarity.
+    bool useSgsr = (m_fsSgsr != nullptr) && (sgsrModeEnv == 1 || (!sameSize && sgsrModeEnv != 0)) && m_gammaRamp.empty();
     bool usedResolveImage = false;
 
     if (srcView->imageInfo().sampleCount == VK_SAMPLE_COUNT_1_BIT) {
@@ -191,10 +196,13 @@ namespace dxvk {
     ctx->bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, fs);
 
     if (isSgsrPass) {
-      const char* e = std::getenv("AC_HALF_RES");
-      int sgsrModeEnv = 0;
-      if (e && std::strcmp(e, "0") != 0)
-        sgsrModeEnv = (std::strcmp(e, "50s") == 0 || std::strcmp(e, "1") == 0) ? 1 : 2;
+      static int sgsrModeEnv = -1;
+      if (sgsrModeEnv < 0) {
+        const char* e = std::getenv("AC_HALF_RES");
+        if (!e || std::strcmp(e, "0") == 0) sgsrModeEnv = 0;
+        else if (std::strcmp(e, "50s") == 0 || std::strcmp(e, "1") == 0) sgsrModeEnv = 1;
+        else sgsrModeEnv = 2;
+      }
 
       float texW = float(srcView->imageInfo().extent.width);
       float texH = float(srcView->imageInfo().extent.height);

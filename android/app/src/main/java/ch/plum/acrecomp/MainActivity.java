@@ -119,9 +119,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            getWindow().setColorMode(android.content.pm.ActivityInfo.COLOR_MODE_HDR);
-        }
         FrameLayout frame = new FrameLayout(this);
         SurfaceView sv = new SurfaceView(this);
         gameView = sv;
@@ -622,7 +619,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         requestRefreshRate(surfaceHolderSurface());
         if (thermalCapFps > 0) nativeSetMaxFps(thermalCapFps);
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
-        if (!envs.contains(";AC_VK_DRIVER=")) nativeSetEnv("AC_VK_DRIVER", Launcher.get(prefs, "driver"));
+        String vkDriver = Launcher.get(prefs, "driver");
+        String turnipSo = prefs.getString("turnip_so", null);
+        boolean hasImportedTurnip = turnipSo != null && new File(turnipSo).isFile();
+        if (!envs.contains(";AC_VK_DRIVER=")) nativeSetEnv("AC_VK_DRIVER", (!"system".equals(vkDriver) && hasImportedTurnip) ? "turnip" : vkDriver);
         if (!envs.contains(";AC_ENHANCE=")) nativeSetEnv("AC_ENHANCE", Launcher.get(prefs, "enhance"));
         if (!envs.contains(";AC_HALF_RES=")) nativeSetEnv("AC_HALF_RES", Launcher.get(prefs, "halfres"));
         if (!envs.contains(";AC_MSAA=")) nativeSetEnv("AC_MSAA", Launcher.get(prefs, "msaa"));
@@ -643,16 +643,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lastPresentCount = 0;
         lastPresentTime = SystemClock.elapsedRealtime();
 
-        // Load imported Turnip driver only when Vulkan driver setting is "auto" or "turnip"
-        String vkDriver = Launcher.get(prefs, "driver");
-        String turnipSo = prefs.getString("turnip_so", null);
-        if (!"system".equals(vkDriver) && turnipSo != null && new File(turnipSo).isFile()) {
-            boolean ok = nativeLoadVulkanDriver(turnipSo);
-            Log.i(TAG, "Turnip driver (" + turnipSo + ") loaded=" + ok);
+        // Pass imported Turnip driver to adrenotools whenever driver is not explicitly "system"
+        if (!"system".equals(vkDriver) && hasImportedTurnip) {
+            File soFile = new File(turnipSo);
+            nativeSetEnv("AC_VK_DRIVER_DIR", soFile.getParent() + "/");
+            nativeSetEnv("AC_VK_DRIVER_LIB", soFile.getName());
+            Log.i(TAG, "Using imported Turnip driver: " + turnipSo);
         }
 
         nativeStart(new File(gameDir(), "AssassinsCreed_Dx9.exe").getAbsolutePath(), gameDir().getAbsolutePath(),
-                user.getAbsolutePath(), temp.getAbsolutePath());
+        user.getAbsolutePath(), temp.getAbsolutePath());
     }
 
     void poll() {

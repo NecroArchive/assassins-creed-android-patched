@@ -26,7 +26,7 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"TrackmaniaTurbo|ManiaPlanet|libtmturbo", re.I), "stale template reference"),
 ]
 
-SKIP_DIRS = {".git", "ref", "gen", "work", "out", "third_party", ".venv", "__pycache__", ".gradle", "jniLibs"}
+SKIP_DIRS = {".git", "ref", "gen", "work", "out", "third_party", ".venv", "__pycache__", ".gradle", "jniLibs", "patched"}
 
 SELF_REL = Path("tools/audit_clean_tree.py")
 

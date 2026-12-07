@@ -1279,7 +1279,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
                 let v = self.read_op_f32(ins, 1);
                 let rv = if m == Mnemonic::Cvtss2si {
-                    self.b.ins().nearest(v)
+                    let mxcsr = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_MXCSR);
+                    let rm = self.b.ins().ushr_imm_s(mxcsr, 13);
+                    let rm = self.b.ins().band_imm_s(rm, 3);
+                    let r_near = self.b.ins().nearest(v);
+                    let r_floor = self.b.ins().floor(v);
+                    let r_ceil = self.b.ins().ceil(v);
+                    let r_trunc = self.b.ins().trunc(v);
+                    let is_1 = self.b.ins().icmp_imm(IntCC::Equal, rm, 1);
+                    let is_2 = self.b.ins().icmp_imm(IntCC::Equal, rm, 2);
+                    let is_3 = self.b.ins().icmp_imm(IntCC::Equal, rm, 3);
+                    let r01 = self.b.ins().select(is_1, r_floor, r_near);
+                    let r012 = self.b.ins().select(is_2, r_ceil, r01);
+                    self.b.ins().select(is_3, r_trunc, r012)
                 } else {
                     v
                 };
@@ -1299,7 +1311,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si => {
                 let v = self.read_op_f64(ins, 1);
                 let rv = if m == Mnemonic::Cvtsd2si {
-                    self.b.ins().nearest(v)
+                    let mxcsr = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_MXCSR);
+                    let rm = self.b.ins().ushr_imm_s(mxcsr, 13);
+                    let rm = self.b.ins().band_imm_s(rm, 3);
+                    let r_near = self.b.ins().nearest(v);
+                    let r_floor = self.b.ins().floor(v);
+                    let r_ceil = self.b.ins().ceil(v);
+                    let r_trunc = self.b.ins().trunc(v);
+                    let is_1 = self.b.ins().icmp_imm(IntCC::Equal, rm, 1);
+                    let is_2 = self.b.ins().icmp_imm(IntCC::Equal, rm, 2);
+                    let is_3 = self.b.ins().icmp_imm(IntCC::Equal, rm, 3);
+                    let r01 = self.b.ins().select(is_1, r_floor, r_near);
+                    let r012 = self.b.ins().select(is_2, r_ceil, r01);
+                    self.b.ins().select(is_3, r_trunc, r012)
                 } else {
                     v
                 };

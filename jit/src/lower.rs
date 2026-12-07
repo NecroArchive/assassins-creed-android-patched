@@ -379,8 +379,7 @@ fn compute_live_flags(decoded: &DecodedFunction) -> (HashMap<u32, u32>, u32, boo
                     break;
                 }
                 FlowControl::Return => {
-                    // Win32 / MSVC x86-32 ABI: arithmetic EFLAGS are caller-saved (dead at RET).
-                    // External tail jumps / fallthroughs still conservatively set `exits_fn = true`.
+                    exits_fn = true;
                     break;
                 }
                 _ => {
@@ -2222,7 +2221,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 }
                 // Win32 / MSVC x86-32 ABI: arithmetic flags are dead at RET (only flush DF if used).
-                self.flush_state_to_cpu(false);
+                self.flush_state_to_cpu(true);
                 self.b.ins().return_(&[ret_va]);
                 Ok(true)
             }

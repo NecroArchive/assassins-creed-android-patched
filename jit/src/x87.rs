@@ -471,8 +471,12 @@ pub unsafe extern "C" fn ac_jit_x87_op(c: *mut RecompCpu, mem_base: usize, tag: 
             cpu.set_st(0, y * (x + 1.0).log2());
         }
         X87_FSCALE => {
-            let s = cpu.st(1).trunc() as i32;
-            let v = cpu.st(0) * 2.0f64.powi(s);
+            let s_f = cpu.st(1);
+            let v = if s_f.is_nan() {
+                s_f
+            } else {
+                cpu.st(0) * 2.0f64.powi(s_f.trunc() as i32)
+            };
             cpu.set_st(0, v);
         }
         X87_FPREM | X87_FPREM1 => {

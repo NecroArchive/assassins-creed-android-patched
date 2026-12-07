@@ -392,4 +392,6 @@ replace("src/d3d9/d3d9_device.cpp", '''    if (m_state.depthStencil == ds)
 
     if (m_state.depthStencil == ds)
       return D3D_OK;''')
+for f in ("dxvk_swapchain_blitter.h", "dxvk_swapchain_blitter.cpp", "sgsr_mobile_spv.h"):
+    shutil.copyfile(pathlib.Path(__file__).parent / f, args.output / "src/dxvk" / f)
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

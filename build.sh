@@ -7,6 +7,7 @@
 set -e
 cd "$(dirname "$0")"
 ARG1=${1:?usage: ./build.sh --lazy | <game folder or ZIP>}
+
 # The Android SDK/NDK tools only exist for x86-64 Linux; on ARM hosts (Apple Silicon) Docker emulates it.
 docker build --platform linux/amd64 -t ac-build build
 mkdir -p work/home

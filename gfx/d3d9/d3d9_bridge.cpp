@@ -323,6 +323,139 @@ void releasePostEnhance() {
     g_enhanceW = g_enhanceH = 0;
 }
 
+bool enhanceEnabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("AC_ENHANCE");
+        on = (e && *e == '1') ? 1 : 0;
+    }
+    return on != 0;
+}
+
+// Fast 1-tap D3D9 ps_2_0 shader (minimal bandwidth on mobile GPUs):
+//   - Subtle dark-moody filmic S-curve without crushing shadows
+//   - Cool-shadow / warm-highlight split tone
+//   - Rich selective vibrance (no vignette)
+void applyPostEnhance(IDirect3DDevice9* device) {
+    if (!enhanceEnabled() || !device) return;
+
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
+        return;
+
+    D3DSURFACE_DESC desc{};
+    if (FAILED(bb->GetDesc(&desc)) || desc.Width < 64 || desc.Height < 64) {
+        bb->Release();
+        return;
+    }
+
+    if (!g_enhanceTex || g_enhanceW != desc.Width || g_enhanceH != desc.Height) {
+        releasePostEnhance();
+        if (FAILED(device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                         desc.Format, D3DPOOL_DEFAULT, &g_enhanceTex, nullptr)) || !g_enhanceTex) {
+            bb->Release();
+            return;
+        }
+        if (FAILED(g_enhanceTex->GetSurfaceLevel(0, &g_enhanceSurf)) || !g_enhanceSurf) {
+            releasePostEnhance();
+            bb->Release();
+            return;
+        }
+        g_enhanceW = desc.Width;
+        g_enhanceH = desc.Height;
+    }
+
+    if (!g_enhancePS) {
+        // 1-tap ps_2_0: single texture fetch + moody contrast + split tone + vibrance
+        static constexpr DWORD kEnhancePs20[] = {
+            0xFFFF0200,                                                             // ps_2_0
+            0x05000051, 0xA00F0005, 0x3E99999A, 0x3F170A3D, 0x3DE147AE, 0x00000000, // def c5, 0.30, 0.59, 0.11, 0.0 (luma)
+            0x05000051, 0xA00F0007, 0x3F7851EC, 0x3F8147AE, 0x3F851EB8, 0x00000000, // def c7, 0.97, 1.01, 1.04, 0.0 (subtle cool shadow)
+            0x05000051, 0xA00F0008, 0x3F851EB8, 0x3F8147AE, 0x3F770A3D, 0x00000000, // def c8, 1.04, 1.01, 0.965, 0.0 (subtle warm highlight)
+            0x0200001F, 0x80000000, 0x90030000,                                     // dcl t0.xy
+            0x0200001F, 0x90000000, 0xA00F0800,                                     // dcl_2d s0
+
+            // Single texture sample (1 tap instead of 5)
+            0x03000042, 0x800F0000, 0xB0E40000, 0xA0E40800,                         // texld r0, t0, s0
+
+            // Luma r2.x = dot(r0.rgb, c5)
+            0x03000008, 0x80010002, 0x80E40000, 0xA0E40005,                         // dp3 r2.x, r0, c5
+
+            // Gentle dark-moody contrast curve: r0 = saturate(r0 * (r0 * c1.y + c1.x))
+            0x04000004, 0x80070003, 0x80E40000, 0xA0550001, 0xA0000001,             // mad r3.xyz, r0, c1.y, c1.x
+            0x03000005, 0x80170000, 0x80E40000, 0x80E40003,                         // mul_sat r0.xyz, r0, r3
+
+            // Subtle cool-shadow / warm-highlight split tone
+            0x03000003, 0x80070003, 0xA0E40008, 0xA0E40007,                         // sub r3.xyz, c8, c7
+            0x04000004, 0x80070003, 0x80000002, 0x80E40003, 0xA0E40007,             // mad r3.xyz, r2.x, r3, c7
+            0x03000005, 0x80170000, 0x80E40000, 0x80E40003,                         // mul_sat r0.xyz, r0, r3
+
+            // Rich selective vibrance without blowing out highlights
+            0x03000008, 0x80010002, 0x80E40000, 0xA0E40005,                         // dp3 r2.x, r0, c5
+            0x03000003, 0x80070003, 0x80E40000, 0x80000002,                         // sub r3.xyz, r0, r2.x
+            0x04000004, 0x80170000, 0x80E40003, 0xA0AA0001, 0x80E40000,             // mad_sat r0.xyz, r3, c1.z, r0
+
+            0x02000001, 0x800F0800, 0x80E40000,                                     // mov oC0, r0
+            0x0000FFFF                                                              // end
+        };
+        if (FAILED(device->CreatePixelShader(kEnhancePs20, &g_enhancePS))) {
+            bb->Release();
+            return;
+        }
+    }
+
+    if (FAILED(device->StretchRect(bb, nullptr, g_enhanceSurf, nullptr, D3DTEXF_POINT))) {
+        bb->Release();
+        return;
+    }
+
+    IDirect3DStateBlock9* sb = nullptr;
+    device->CreateStateBlock(D3DSBT_ALL, &sb);
+
+    device->SetRenderTarget(0, bb);
+    device->SetDepthStencilSurface(nullptr);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+
+    device->SetVertexShader(nullptr);
+    device->SetPixelShader(g_enhancePS);
+    device->SetTexture(0, g_enhanceTex);
+    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+
+    // Light, balanced dark/moody vibrant preset (zero vignette):
+    // c1.x = shadowBase (0.94 -> only ~6% darker in deep shadows instead of 16%)
+    // c1.y = contrastLift (0.14 -> brings highlights back up to 1.08x so midtones stay clear)
+    // c1.z = vibranceBoost (0.24 -> rich colors without neon clipping)
+    const float c1[4] = { 0.94f, 0.14f, 0.24f, 0.0f };
+    device->SetPixelShaderConstantF(1, c1, 1);
+
+    const float w = float(desc.Width);
+    const float h = float(desc.Height);
+    const float quad[4][6] = {
+        { -0.5f,     -0.5f,     0.0f, 1.0f, 0.0f, 0.0f },
+        { w - 0.5f,  -0.5f,     0.0f, 1.0f, 1.0f, 0.0f },
+        { -0.5f,     h - 0.5f,  0.0f, 1.0f, 0.0f, 1.0f },
+        { w - 0.5f,  h - 0.5f,  0.0f, 1.0f, 1.0f, 1.0f },
+    };
+    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+
+    if (sb) {
+        sb->Apply();
+        sb->Release();
+    }
+    bb->Release();
+}
+
 // FIFO presentation paces frames to the display evenly; otherwise IMMEDIATE/MAILBOX and the glue's
 // frame limiter.
 UINT hostPresentInterval(){static int v=-1;if(v<0){const char* e=std::getenv("AC_VSYNC");v=e&&*e=='1';}return v?D3DPRESENT_INTERVAL_ONE:D3DPRESENT_INTERVAL_IMMEDIATE;}
@@ -881,8 +1014,8 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         if(!window||deviceResetPending)return D3DERR_DEVICELOST;
         auto source=static_cast<const RECT*>(pointer(args[1])),destination=static_cast<const RECT*>(pointer(args[2]));
         auto dirty=static_cast<const RGNDATA*>(pointer(args[4]));
-        if(kind==2){auto dev=static_cast<IDirect3DDevice9*>(object);frameCheck(dev);}
-        else{IDirect3DDevice9* d=nullptr;if(SUCCEEDED(static_cast<IDirect3DSwapChain9*>(object)->GetDevice(&d))&&d){frameCheck(d);d->Release();}}
+        if(kind==2){auto dev=static_cast<IDirect3DDevice9*>(object);applyPostEnhance(dev);frameCheck(dev);}
+        else{IDirect3DDevice9* d=nullptr;if(SUCCEEDED(static_cast<IDirect3DSwapChain9*>(object)->GetDevice(&d))&&d){applyPostEnhance(d);frameCheck(d);d->Release();}}
         return kind==2?static_cast<IDirect3DDevice9*>(object)->Present(source,destination,window,dirty):
             static_cast<IDirect3DSwapChain9*>(object)->Present(source,destination,window,dirty,args[5]);
     }
