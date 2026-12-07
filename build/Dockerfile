@@ -13,7 +13,7 @@ ENV ANDROID_SDK=/sdk ANDROID_HOME=/sdk
 RUN mkdir -p /sdk/cmdline-tools && cd /tmp \
  && curl -fsSLo tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
  && unzip -q tools.zip -d /sdk/cmdline-tools && mv /sdk/cmdline-tools/cmdline-tools /sdk/cmdline-tools/latest && rm tools.zip \
- && yes | /sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null \
- && /sdk/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724" "cmake;3.31.6" > /dev/null \
+ && yes | /sdk/cmdline-tools/latest/bin/sdkmanager --licenses \
+ && /sdk/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724" "cmake;3.31.6" \
  && chmod -R a+rwX /sdk
 WORKDIR /w
