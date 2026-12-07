@@ -37,7 +37,7 @@ if [ ! -f third_party/turnip/libvulkan_turnip.so ]; then
   mkdir -p third_party/turnip
   TMPZIP=$(mktemp /tmp/turnip.XXXXXX.zip)
   if curl -fsSL -o "$TMPZIP" "https://github.com/K11MCH1/AdrenoToolsDrivers/releases/download/v26.0.0-rc08/Turnip_v26.0.0_R8_Gmem.zip"; then
-    python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith(".so")][0]; open(sys.argv[2],"wb").write(z.read(n[0]))' "$TMPZIP" third_party/turnip/libvulkan_turnip.so
+    python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith(".so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" third_party/turnip/libvulkan_turnip.so
   else
     echo "warning: could not fetch Turnip ZIP; building without bundled Turnip"
   fi
