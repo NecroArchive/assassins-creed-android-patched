@@ -105,18 +105,6 @@ cd assassins-creed-android
 
 Result: `out/AssassinsCreed-Android-<version>-lazy.apk` (~4 MB) or `out/AssassinsCreed-Android-<version>.apk` (~153 MB).
 
-
-NOTE:
-Patches only work in expert build.
-Run expert build one time (So that it will download dxvk source files, ignore failures or errors as long as the source files are downloaded).
-Then do
-```sh
-cp patched/dxvk_swapchain_blitter.h third_party/dxvk-native/src/dxvk/dxvk_swapchain_blitter.h 
-cp patched/dxvk_swapchain_blitter.cpp third_party/dxvk-native/src/dxvk/dxvk_swapchain_blitter.cpp
-cp patched/sgsr_mobile_spv.h third_party/dxvk-native/src/dxvk/sgsr_mobile_spv.h 
-```
-Compile an expert build again.
-
 What `build.sh` does (in Docker; details in `tools/build_all.sh`):
 
 1. copies `AssassinsCreed_Dx9.exe`, `binkw32.dll` and `eax.dll` from your game folder/ZIP to `ref/`
