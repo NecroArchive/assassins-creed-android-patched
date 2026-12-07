@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4-lazy — 2026-12-07
+- **Fixed bottom-edge vertical UV streaking and diagonal bottom-right corner cutout on 16:10 / non-16:9 displays (`gfx/d3d9/d3d9_bridge.cpp`)**:
+  - `drawQuadAsTriangle()` (the single-triangle workaround for Adreno 830 checkerboard flicker) previously rewrote **every** `DrawPrimitiveUP` triangle-strip quad into an oversized triangle, assuming viewport clipping would match the quad bounds. On 16:10 displays (e.g. Galaxy Tab S8 Ultra `2960×1848`, iPlay 60 `1920×1200`), AC1 renders its 16:9 frame as a letterboxed sub-rectangle (`y = 92..1756`), so the oversized triangle spilled into the bottom letterbox bar with UV clamp-to-edge vertical streaks and a diagonal black cutout at the bottom-right corner.
+  - `drawQuadAsTriangle()` now checks that the quad is an axis-aligned rectangle covering the full current viewport (NDC `[-1,1]×[-1,1]` or full viewport pixels `[vp.X..vp.X+W, vp.Y..vp.Y+H]`) before replacing it, leaving sub-rect / letterboxed quads as exact 2-triangle strips.
+  - Verified live on Galaxy Tab S8 Ultra (`2960×1848`, 16:10): clean symmetrical 16:9 letterbox bars top & bottom with zero streaking and zero corner cutout (`docs/images/menu-lazy-tabs8.jpg`).
+
 ## 0.5.3-lazy — 2026-12-06
 - **Fixed black 3D scene / missing world & character geometry on Qualcomm stock Vulkan drivers (`gfx/dxvk9/prepare.py`, addresses #5, #2)**:
   - Backported DXVK **`USCALED`/`SSCALED` vertex-attribute emulation (`D3DDECLTYPE_UBYTE4`, `SHORT2`, `SHORT4`)** via `D3D9SpecConstantId::VertexScaledAttrs` from the Brotherhood/Revelations ports. On Qualcomm Adreno 6xx/7xx stock Vulkan 1.1 drivers that lack `VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT` for `*_USCALED`/`*_SSCALED`, static 3D world meshes (`SHORT4`/`SHORT2`) previously vanished into a black screen while 2D HUD text (`FLOAT`) rendered normally, and skinned character bone indices (`UBYTE4`) read garbage.
